@@ -62,6 +62,13 @@ const MODEL_SPECS: Record<string, ModelSpec> = {
     modalities: MULTIMODAL,
     effort: 'companion'
   },
+  'claude-sonnet-5-5': {
+    name: 'Claude Sonnet 5.5',
+    rate: '1.3x',
+    limit: CONTEXT_1M,
+    modalities: MULTIMODAL,
+    effort: 'companion'
+  },
 
   // Claude Haiku
   'claude-haiku-4-5': {
@@ -107,6 +114,13 @@ const MODEL_SPECS: Record<string, ModelSpec> = {
     modalities: MULTIMODAL,
     effort: 'companion'
   },
+  'claude-opus-5-5': {
+    name: 'Claude Opus 5.5',
+    rate: '2x',
+    limit: CONTEXT_1M,
+    modalities: MULTIMODAL,
+    effort: 'companion'
+  },
   'claude-fable-5-1': {
     name: 'Claude Fable 5.1',
     rate: '6x',
@@ -117,21 +131,21 @@ const MODEL_SPECS: Record<string, ModelSpec> = {
   // OpenAI GPT-5.6
   'gpt-5.6-sol': {
     name: 'GPT-5.6 Sol',
-    rate: '2.4x',
+    rate: '4.4x',
     limit: { context: 272000, output: 64000 },
     modalities: TEXT_ONLY,
     effort: 'native'
   },
   'gpt-5.6-terra': {
     name: 'GPT-5.6 Terra',
-    rate: '1.0x',
+    rate: '2.2x',
     limit: { context: 272000, output: 64000 },
     modalities: TEXT_ONLY,
     effort: 'native'
   },
   'gpt-5.6-luna': {
     name: 'GPT-5.6 Luna',
-    rate: '0.1x',
+    rate: '1.1x',
     limit: { context: 272000, output: 64000 },
     modalities: TEXT_ONLY,
     effort: 'native'
