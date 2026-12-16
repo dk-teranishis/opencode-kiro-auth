@@ -306,7 +306,8 @@ describe('CodeWhisperer tool compatibility', () => {
                 function: { name: LONG_TOOL_NAME, arguments: '{"query":"security"}' }
               }
             ]
-          }
+          },
+          { role: 'tool', tool_call_id: 'call-1', content: 'ok' }
         ]
       },
       MODEL,

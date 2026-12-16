@@ -1,11 +1,12 @@
 import type Libsql from 'libsql'
 import Database from 'libsql'
-import { existsSync, mkdirSync } from 'node:fs'
+import { chmodSync, closeSync, mkdirSync, openSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import type { ManagedAccount } from '../types'
 import { deduplicateAccounts, mergeAccounts, withDatabaseLock } from './locked-operations'
 import { runMigrations } from './migrations'
+import { UsageStore } from './usage-store'
 
 function getBaseDir(): string {
   const p = process.platform
@@ -16,17 +17,40 @@ function getBaseDir(): string {
 
 export const DB_PATH = join(getBaseDir(), 'kiro.db')
 
+function restrictPermissions(path: string): void {
+  try {
+    chmodSync(path, 0o600)
+  } catch {
+    // Sidecars may not exist, and some filesystems don't support POSIX modes.
+  }
+}
+
 export class KiroDatabase {
   private db: Libsql.Database
   private path: string
+  readonly usage: UsageStore
 
   constructor(path: string = DB_PATH) {
     this.path = path
-    const dir = join(path, '..')
-    if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
+    if (path !== ':memory:') {
+      mkdirSync(dirname(path), { recursive: true })
+      closeSync(openSync(path, 'a', 0o600))
+      restrictPermissions(path)
+    }
     this.db = new Database(path)
-    this.db.pragma('busy_timeout = 5000')
-    this.init()
+    this.usage = new UsageStore(this.db)
+    try {
+      this.db.pragma('busy_timeout = 5000')
+      this.init()
+    } catch (error) {
+      this.db.close()
+      throw error
+    } finally {
+      if (path !== ':memory:') {
+        restrictPermissions(`${path}-wal`)
+        restrictPermissions(`${path}-shm`)
+      }
+    }
   }
   private init() {
     this.db.pragma('journal_mode = WAL')
@@ -42,6 +66,27 @@ export class KiroDatabase {
       )
     `)
     runMigrations(this.db)
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS usage_sync_gate (
+        id INTEGER PRIMARY KEY CHECK (id = 1), acquired_at INTEGER NOT NULL
+      )
+    `)
+  }
+
+  acquireUsageSyncLock(): boolean {
+    const now = Date.now()
+    // This is a cooldown, not a mutex: process exit must not give it up early.
+    return (
+      this.db
+        .prepare(
+          `
+        INSERT INTO usage_sync_gate (id, acquired_at) VALUES (1, ?)
+        ON CONFLICT(id) DO UPDATE SET acquired_at = excluded.acquired_at
+        WHERE usage_sync_gate.acquired_at <= ?
+      `
+        )
+        .run(now, now - 5 * 60_000).changes > 0
+    )
   }
 
   getAccounts(): any[] {
@@ -95,41 +140,67 @@ export class KiroDatabase {
   }
 
   async upsertAccount(acc: ManagedAccount): Promise<void> {
-    await withDatabaseLock(this.path, async () => {
-      const existing = this.getAccounts().map(this.rowToAccount)
-      const merged = mergeAccounts(existing, [acc])
-      const deduplicated = deduplicateAccounts(merged)
-
-      this.db.exec('BEGIN TRANSACTION')
-      try {
-        for (const account of deduplicated) {
-          this.upsertAccountInternal(account)
-        }
-        this.db.exec('COMMIT')
-      } catch (e) {
-        this.db.exec('ROLLBACK')
-        throw e
-      }
-    })
+    await this.batchUpsertAccounts([acc])
   }
 
   async batchUpsertAccounts(accounts: ManagedAccount[]): Promise<void> {
     await withDatabaseLock(this.path, async () => {
-      const existing = this.getAccounts().map(this.rowToAccount)
-      const merged = mergeAccounts(existing, accounts)
-      const deduplicated = deduplicateAccounts(merged)
-
-      this.db.exec('BEGIN TRANSACTION')
-      try {
-        for (const account of deduplicated) {
-          this.upsertAccountInternal(account)
-        }
-        this.db.exec('COMMIT')
-      } catch (e) {
-        this.db.exec('ROLLBACK')
-        throw e
-      }
+      this.db
+        .transaction(() => {
+          const existing = this.getAccounts().map(this.rowToAccount)
+          for (const account of deduplicateAccounts(mergeAccounts(existing, accounts))) {
+            this.upsertAccountInternal(account)
+          }
+        })
+        .immediate()
     })
+  }
+
+  updateAccountTokens(account: ManagedAccount): void {
+    this.db
+      .prepare(
+        `
+        UPDATE accounts SET access_token = ?, refresh_token = ?, expires_at = ?,
+          last_used = MAX(COALESCE(last_used, 0), ?), email = ?,
+          profile_arn = ?, oidc_region = ?, region = ?, client_id = ?, client_secret = ?,
+          is_healthy = 1, fail_count = 0, unhealthy_reason = NULL, recovery_time = NULL
+        WHERE id = ?
+      `
+      )
+      .run(
+        account.accessToken,
+        account.refreshToken,
+        account.expiresAt,
+        account.lastUsed ?? 0,
+        account.email,
+        account.profileArn ?? null,
+        account.oidcRegion ?? null,
+        account.region,
+        account.clientId ?? null,
+        account.clientSecret ?? null,
+        account.id
+      )
+  }
+
+  updateAccountUsage(
+    id: string,
+    { usedCount, limitCount, email }: { usedCount: number; limitCount: number; email?: string }
+  ): void {
+    // last_sync denotes CLI-managed accounts; quota refresh must not set it.
+    this.db
+      .prepare(
+        `
+        UPDATE accounts SET used_count = ?, limit_count = ?,
+          email = COALESCE(?, email) WHERE id = ?
+      `
+      )
+      .run(usedCount, limitCount, email || null, id)
+  }
+
+  updateAccountOidcRegion(id: string, refreshToken: string, oidcRegion: string): void {
+    this.db
+      .prepare('UPDATE accounts SET oidc_region = ? WHERE id = ? AND refresh_token = ?')
+      .run(oidcRegion, id, refreshToken)
   }
 
   async deleteAccount(id: string): Promise<void> {
@@ -144,10 +215,10 @@ export class KiroDatabase {
     await withDatabaseLock(this.path, async () => {
       const now = Date.now()
 
-      this.db.exec('BEGIN TRANSACTION')
-      try {
-        const stmt = this.db.prepare(
-          `
+      this.db
+        .transaction(() => {
+          const stmt = this.db.prepare(
+            `
             UPDATE accounts
             SET is_healthy = 0,
                 unhealthy_reason = ?,
@@ -157,17 +228,13 @@ export class KiroDatabase {
                 last_sync = ?
             WHERE id = ?
           `
-        )
+          )
 
-        for (const id of ids) {
-          stmt.run(reason, now, id)
-        }
-
-        this.db.exec('COMMIT')
-      } catch (e) {
-        this.db.exec('ROLLBACK')
-        throw e
-      }
+          for (const id of ids) {
+            stmt.run(reason, now, id)
+          }
+        })
+        .immediate()
     })
   }
 
@@ -245,7 +312,49 @@ export class KiroDatabase {
     }
   }
 
-  close() {
+  checkpoint(): void {
+    try {
+      // A sibling reader may hold the WAL; cleanup must not wait for it.
+      this.db.pragma('busy_timeout = 0')
+      try {
+        this.db.pragma('wal_checkpoint(TRUNCATE)')
+      } finally {
+        this.db.pragma('busy_timeout = 5000')
+      }
+    } catch {
+      // The next idle connection can reclaim it.
+    }
+  }
+
+  getModelCatalog(key: string) {
+    this.db.pragma('busy_timeout = 0')
+    try {
+      return this.db
+        .prepare('SELECT models, attempted_at, ttl_ms FROM model_catalog WHERE key = ?')
+        .get(key) as { models: string; attempted_at: number; ttl_ms: number } | undefined
+    } finally {
+      this.db.pragma('busy_timeout = 5000')
+    }
+  }
+
+  setModelCatalog(key: string, models: string, ttlMs: number): void {
+    // Best-effort cache writes should not stall inference behind a sibling writer.
+    this.db.pragma('busy_timeout = 0')
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO model_catalog (key, models, attempted_at, ttl_ms) VALUES (?, ?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET models = excluded.models,
+             attempted_at = excluded.attempted_at, ttl_ms = excluded.ttl_ms`
+        )
+        .run(key, models, Date.now(), ttlMs)
+    } finally {
+      this.db.pragma('busy_timeout = 5000')
+    }
+  }
+
+  close(): void {
+    this.checkpoint()
     this.db.close()
   }
 }

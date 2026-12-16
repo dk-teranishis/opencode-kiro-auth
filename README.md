@@ -82,19 +82,31 @@ reachable from a budget alone:
 
 | OpenCode budget | Kiro effort |
 | --------------- | ----------- |
-| `<= 16384` | `low` |
-| `<= 32768` | `medium` |
-| `<= 65536` | `high` |
-| `<= 98304` | `xhigh` |
-| `> 98304` | `max` |
+| `<= 16384`      | `low`       |
+| `<= 32768`      | `medium`    |
+| `<= 65536`      | `high`      |
+| `<= 98304`      | `xhigh`     |
+| `> 98304`       | `max`       |
 
-`xhigh` is only available on opus-4.7, opus-4.8, opus-5 and sonnet-5. Those models
-get a five-variant ladder; the rest get four, and a budget in the `xhigh` band is
-clamped to `max`.
+With the built-in Claude profiles, Opus 4.7/4.8/5/5.5, Sonnet 5/5.5 and Fable
+5.2 offer `xhigh`. On the four-level Claude ladders, an `xhigh` budget still
+maps to `max`. Fable 5.1 uses a conservative four-level fallback.
 
-Kiro's GPT-5.6 tiers are advertised with their native reasoning contract. They
-use `reasoning.effort` / `reasoning.mode` rather than `output_config.effort`, so
-their effort mapping is handled separately from the Claude thinking variants.
+GPT 5.6, GPT 6 Luna and GPT 6.2 Astra expose native variants without a
+`-thinking` companion. Their built-in profiles send `reasoning.effort` rather
+than `output_config.effort`. Astra does not accept `reasoning.effort: none`.
+
+The SDK transport loads Kiro's per-account model catalog in the background.
+When it advertises an effort channel and allowed levels, an unavailable effort
+maps to the nearest lower allowed level (or the lowest if none is lower).
+Requests send `max_tokens` only when the schema permits it, within the advertised
+limits. The catalog cache also records prompt-caching support and checkpoint
+limits, but does not add cache checkpoints to requests. If discovery fails,
+SDK requests use the built-in model profiles. ACP uses the Kiro CLI's model list.
+
+The SDK registry includes Claude Fable 5.1/5.2, GPT 6 Luna, GPT 6.2 Astra,
+Amazon Ergo, and Kimi K3. Sonnet 5.5 advertises a 128,000-token output limit by
+default. Model availability depends on the Kiro account and region.
 
 Use `~/.config/opencode/kiro.json` for plugin-wide behavior such as auth sync,
 account selection, retry limits, and `auto_effort_mapping`. A top-level `effort`
@@ -147,6 +159,25 @@ ACP tool permissions are intentionally denied in this phase (`trustAllTools` is
 false). Do not use ACP for tool-using workflows until the OpenCode-to-ACP
 permission mapping is evaluated. Return to the direct SDK compatibility route by
 setting `"transport": "sdk"` and restarting OpenCode.
+
+### Compaction format diagnostics
+
+If OpenCode reports `Compaction summary did not match the required template`,
+capture the final compaction status without saving prompt, summary, recent-context,
+response, session ID, or raw error text:
+
+```bash
+node scripts/observe-compaction-outcome.mjs \
+  --session <session-id> \
+  --wait-ms 60000 \
+  --out ~/.config/opencode/kiro-logs/compaction-observations.jsonl
+```
+
+The observer reads only the OpenCode message metadata and writes JSONL with a
+terminal status, model ID, token counts, error type/status, and a
+`templateMismatch` boolean. The output file is set to mode `0600`. It uses the
+default local OpenCode service; provide `--server <url>` only for an explicit
+server. The script does not trigger compaction or any model request.
 
 ## Setup
 
@@ -249,7 +280,9 @@ credentials.
 and that `kiro-cli login` succeeds.
 
 The plugin supports extensive configuration options.
-Edit `~/.config/opencode/kiro.json`:
+Edit `~/.config/opencode/kiro.json`. On startup the plugin creates the file with
+defaults or adds missing settings introduced by newer versions. It preserves
+existing values and unknown keys. Invalid JSON is logged and left untouched.
 
 ```json
 {
@@ -261,10 +294,14 @@ Edit `~/.config/opencode/kiro.json`:
   "rate_limit_retry_delay_ms": 5000,
   "rate_limit_max_retries": 3,
   "max_request_iterations": 20,
-  "request_timeout_ms": 120000,
+  "request_timeout_ms": 300000,
+  "stream_idle_timeout_ms": 120000,
+  "max_payload_bytes": 5000000,
   "token_expiry_buffer_ms": 120000,
   "usage_sync_max_retries": 3,
   "usage_tracking_enabled": true,
+  "show_usage_in_model_name": true,
+  "trace": false,
   "auto_effort_mapping": true,
   "enable_log_api_request": false
 }
@@ -275,7 +312,7 @@ Edit `~/.config/opencode/kiro.json`:
 - `auto_sync_kiro_cli`: Automatically sync sessions from Kiro CLI (default: `true`).
 - `account_selection_strategy`: Account rotation strategy (`sticky`, `round-robin`,
   `lowest-usage`).
-- `default_region`: AWS region (`us-east-1`, `us-west-2`).
+- `default_region`: Region used when an account does not name one. Only `us-east-1` and `eu-central-1` host Kiro; any other value is replaced by `us-east-1` and the substitution is logged. This is separate from `idc_region`, which accepts any AWS region.
 - `idc_start_url`: Default IAM Identity Center Start URL (e.g.
   `https://your-company.awsapps.com/start`). Leave unset/blank to default to AWS Builder
   ID.
@@ -284,17 +321,37 @@ Edit `~/.config/opencode/kiro.json`:
 - `rate_limit_retry_delay_ms`: Delay between rate limit retries (1000-60000ms).
 - `rate_limit_max_retries`: Maximum retry attempts for rate limits (0-10).
 - `max_request_iterations`: Maximum loop iterations to prevent hangs (10-1000).
-- `request_timeout_ms`: Request timeout in milliseconds (60000-600000ms).
+- `request_timeout_ms`: How long Kiro may take to start answering, in milliseconds (30000-600000, default 300000). Not a limit on a stream that is already running.
+- `stream_idle_timeout_ms`: Longest silence allowed between two events of a streaming answer (0-600000, default 120000; `0` turns it off). A stall before any output is retried; after output it ends with an error.
+- `max_payload_bytes`: Request size above which the plugin hands the conversation back to OpenCode to compact, then trims it itself if still too large (default 5000000).
 - `token_expiry_buffer_ms`: Token refresh buffer time (30000-300000ms).
 - `usage_sync_max_retries`: Retry attempts for usage sync (0-5).
-- `auth_server_port_start`: Legacy/ignored (no local auth server).
-- `auth_server_port_range`: Legacy/ignored (no local auth server).
-- `usage_tracking_enabled`: Enable usage tracking and toast notifications.
+- `usage_tracking_enabled`: Enable SDK usage sync and usage snapshots (default: `true`).
+- `show_usage_in_model_name`: Show the first account's known quota percentage
+  next to SDK model names (default: `true`). Model IDs stay the same.
+- `trace`: Log SDK credit metering, request timings and payload sizes
+  (`[CREDITS]`, `[TIMING]`, `[PAYLOAD]`; default: `false`). Does not log request bodies.
 - `auto_effort_mapping`: Automatically map OpenCode thinking budgets to Kiro effort
   levels for supported models (default: `true`).
 - `enable_log_api_request`: Enable detailed API request logging. Request logs
   include the resolved `additionalModelRequestFields`, so this is how you confirm
   which effort level actually went out on the wire.
+
+## Usage snapshot for the OpenChamber panel
+
+With `transport: "sdk"` and `usage_tracking_enabled: true`, the plugin
+atomically writes `kiro-usage.json` beside `kiro.json`. The
+[OpenChamber panel](https://github.com/Servoy/openchamber-panel) can read it
+to show the account pool's plan, included quota, overage billing and reset
+dates, as well as per-account and per-session credits metered by Kiro.
+When multiple healthy accounts are available, the plugin prefers accounts
+that aren't known to have started paying for overage.
+
+The snapshot lists up to 50 recent sessions; account totals cover the last
+seven days even when there are more sessions. Token totals and tool-call
+counts come from OpenCode's own database, opened read-only. Those fields
+are omitted if the database is unavailable. The snapshot contains account
+email addresses but no credentials, prompts, or tool arguments/results.
 
 ## Storage
 

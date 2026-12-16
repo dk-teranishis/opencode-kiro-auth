@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto'
+import { resolveAccountRegion } from '../constants'
 import { decodeRefreshToken, encodeRefreshToken } from '../kiro/auth'
 import { isPermanentError } from './health'
 import * as logger from './logger'
 import { kiroDb } from './storage/sqlite'
+import type { QuotaReading } from './storage/usage-store'
 import { writeToKiroCli } from './sync/kiro-cli'
 import type {
   AccountSelectionStrategy,
@@ -98,7 +100,7 @@ export class AccountManager {
   }
   getCurrentOrNext(): ManagedAccount | null {
     const now = Date.now()
-    const available = this.accounts.filter((a) => {
+    let available = this.accounts.filter((a) => {
       if (!a.isHealthy) {
         if (isPermanentError(a.unhealthyReason)) {
           return false
@@ -113,6 +115,25 @@ export class AccountManager {
       }
       return !(a.rateLimitResetTime && now < a.rateLimitResetTime)
     })
+    let quotas: Map<string, QuotaReading> | undefined
+    if (this.accounts.length > 1) {
+      try {
+        quotas = kiroDb.usage?.getQuotas()
+      } catch {
+        // Quota diagnostics must not stop account selection.
+      }
+    }
+    const burnsOverage = (account: ManagedAccount) => {
+      const q = quotas?.get(account.id)
+      return (
+        q?.info.overageStatus === 'ENABLED' &&
+        q.limit > 0 &&
+        q.used >= q.limit &&
+        (q.info.resetAt === undefined || q.info.resetAt > now)
+      )
+    }
+    const included = available.filter((a) => !burnsOverage(a))
+    if (included.length > 0) available = included
     let selected: ManagedAccount | undefined
     if (available.length > 0) {
       if (this.strategy === 'sticky') {
@@ -145,7 +166,10 @@ export class AccountManager {
             !a.recoveryTime
         )
         .sort(
-          (a, b) => (a.usedCount || 0) - (b.usedCount || 0) || (a.lastUsed || 0) - (b.lastUsed || 0)
+          (a, b) =>
+            Number(burnsOverage(a)) - Number(burnsOverage(b)) ||
+            (a.usedCount || 0) - (b.usedCount || 0) ||
+            (a.lastUsed || 0) - (b.lastUsed || 0)
         )[0]
       if (fallback) {
         fallback.isHealthy = true
@@ -175,13 +199,15 @@ export class AccountManager {
         delete a.unhealthyReason
         delete a.recoveryTime
       }
-      kiroDb.upsertAccount(a).catch((e) =>
+      try {
+        kiroDb.updateAccountUsage(id, meta)
+      } catch (e) {
         logger.warn('DB write failed', {
           method: 'updateUsage',
           email: a.email,
           error: e instanceof Error ? e.message : String(e)
         })
-      )
+      }
     }
   }
   addAccount(a: ManagedAccount): void {
@@ -213,34 +239,43 @@ export class AccountManager {
   }
   updateFromAuth(a: ManagedAccount, auth: KiroAuthDetails): void {
     const acc = this.accounts.find((x) => x.id === a.id)
-    if (acc) {
-      acc.accessToken = auth.access
-      acc.expiresAt = auth.expires
-      acc.lastUsed = Date.now()
-      if (auth.email) acc.email = auth.email
-      const p = decodeRefreshToken(auth.refresh)
-      acc.refreshToken = p.refreshToken
-      if (p.profileArn) acc.profileArn = p.profileArn
-      if (p.clientId) acc.clientId = p.clientId
-      acc.failCount = 0
-      acc.isHealthy = true
-      delete acc.unhealthyReason
-      delete acc.recoveryTime
-      kiroDb.upsertAccount(acc).catch((e) =>
-        logger.warn('DB write failed', {
-          method: 'updateFromAuth',
-          email: acc.email,
-          error: e instanceof Error ? e.message : String(e)
-        })
-      )
-      writeToKiroCli(acc).catch((e) =>
-        logger.warn('CLI write failed', {
-          method: 'updateFromAuth',
-          email: acc.email,
-          error: e instanceof Error ? e.message : String(e)
-        })
-      )
+    if (!acc) return
+    const parts = decodeRefreshToken(auth.refresh)
+    const updated = {
+      ...acc,
+      accessToken: auth.access,
+      expiresAt: auth.expires,
+      lastUsed: Date.now(),
+      email: auth.email || acc.email,
+      refreshToken: parts.refreshToken,
+      profileArn: auth.profileArn ?? acc.profileArn,
+      region: auth.region,
+      oidcRegion: auth.oidcRegion ?? acc.oidcRegion,
+      clientId: parts.clientId ?? acc.clientId,
+      clientSecret: parts.clientSecret ?? acc.clientSecret,
+      failCount: 0,
+      isHealthy: true,
+      unhealthyReason: undefined,
+      recoveryTime: undefined
     }
+    try {
+      kiroDb.updateAccountTokens(updated)
+    } catch (e) {
+      logger.warn('DB write failed', {
+        method: 'updateFromAuth',
+        email: acc.email,
+        error: e instanceof Error ? e.message : String(e)
+      })
+      // Keep the exchange result in memory: a rotating refresh token may already be spent.
+    }
+    Object.assign(acc, updated)
+    writeToKiroCli(acc).catch((e) =>
+      logger.warn('CLI write failed', {
+        method: 'updateFromAuth',
+        email: acc.email,
+        error: e instanceof Error ? e.message : String(e)
+      })
+    )
   }
   markRateLimited(a: ManagedAccount, ms: number): void {
     const acc = this.accounts.find((x) => x.id === a.id)
@@ -305,8 +340,8 @@ export class AccountManager {
       access: a.accessToken,
       expires: a.expiresAt,
       authMethod: a.authMethod,
-      region: a.region,
-      oidcRegion: a.oidcRegion,
+      region: resolveAccountRegion(a, logger.warn),
+      oidcRegion: a.oidcRegion || (a.authMethod === 'idc' ? a.region : undefined),
       profileArn: a.profileArn,
       clientId: a.clientId,
       clientSecret: a.clientSecret,

@@ -2,24 +2,37 @@ import { GenerateAssistantResponseCommand } from '@aws/codewhisperer-streaming-c
 import type { AccountRepository } from '../../infrastructure/database/account-repository'
 import type { AccountManager } from '../../plugin/accounts'
 import type { KiroConfig } from '../../plugin/config'
-import { buildEffortRequestFields } from '../../plugin/effort'
 import { isPermanentError } from '../../plugin/health'
+import { kiroHeaders } from '../../plugin/http-headers'
 import * as logger from '../../plugin/logger'
-import { transformToSdkRequest } from '../../plugin/request'
-import { createSdkClient } from '../../plugin/sdk-client'
+import { transformToSdkRequest, type PreparedSdkRequest } from '../../plugin/request'
+import { acquireSdkClient, createSdkClient } from '../../plugin/sdk-client'
+import { createCreditMeter } from '../../plugin/streaming/credit-meter'
+import { idleWatchdogOptions } from '../../plugin/streaming/idle-watchdog'
 import { syncFromKiroCli } from '../../plugin/sync/kiro-cli'
-import type { KiroAuthDetails, ManagedAccount, SdkPreparedRequest } from '../../plugin/types'
+import type { KiroAuthDetails, ManagedAccount } from '../../plugin/types'
 import { AccountSelector } from '../account/account-selector'
 import { UsageTracker } from '../account/usage-tracker'
 import { TokenRefresher } from '../auth/token-refresher'
 import { ErrorHandler } from './error-handler'
-import { ResponseHandler } from './response-handler'
+import { resolveKiroUrl } from './kiro-url'
+import { ResponseHandler, TransientStreamError } from './response-handler'
 import { RetryStrategy } from './retry-strategy'
 
 type ToastFunction = (message: string, variant: 'info' | 'warning' | 'success' | 'error') => void
 
-const KIRO_API_PATTERN = /^(https?:\/\/)?q\.[a-z0-9-]+\.amazonaws\.com/
 const REAUTH_FAILURE_COOLDOWN_MS = 60000
+const SIGN_IN_REQUIRED = 'Kiro: your session has expired. Sign in to Kiro again and retry.'
+let rewriteLogged = false
+
+function errorResponse(status: number, message: string, code?: string): Response {
+  return Response.json(
+    {
+      error: { message, type: code ? 'invalid_request_error' : 'kiro_error', ...(code && { code }) }
+    },
+    { status }
+  )
+}
 
 export class RequestHandler {
   private accountSelector: AccountSelector
@@ -30,6 +43,7 @@ export class RequestHandler {
   private retryStrategy: RetryStrategy
   private reauthInFlight: Promise<boolean> | null = null
   private lastFailedReauthAt = 0
+  private overCapConversations = new Map<string, number>()
   private static kiroRequestQueue: Promise<void> = Promise.resolve()
 
   constructor(
@@ -41,29 +55,58 @@ export class RequestHandler {
     this.accountSelector = new AccountSelector(accountManager, config, syncFromKiroCli, repository)
     this.tokenRefresher = new TokenRefresher(config, accountManager, syncFromKiroCli, repository)
     this.errorHandler = new ErrorHandler(config, accountManager, repository)
-    this.responseHandler = new ResponseHandler()
+    this.responseHandler = new ResponseHandler(idleWatchdogOptions(config.stream_idle_timeout_ms))
     this.usageTracker = new UsageTracker(config, accountManager, repository)
     this.retryStrategy = new RetryStrategy(config)
   }
 
-  async handle(input: any, init: any, showToast: ToastFunction): Promise<Response> {
-    const url = typeof input === 'string' ? input : input.url
+  async handle(
+    input: RequestInfo | URL,
+    init: RequestInit | undefined,
+    showToast: ToastFunction,
+    sessionId?: string
+  ): Promise<Response> {
+    const incoming = input instanceof Request ? input.url : String(input)
+    const url = resolveKiroUrl(incoming)
 
-    if (!KIRO_API_PATTERN.test(url)) {
+    if (!url) {
       return fetch(input, init)
     }
+    if (url !== incoming && !rewriteLogged) {
+      rewriteLogged = true
+      logger.log(
+        `[URL] request URL was rewritten; using ${new URL(url).host} (arrived via ${new URL(incoming).host})`
+      )
+    }
 
-    // V2 session hooks pass a Request rather than fetch's separate URL/init
-    // arguments. Materialize its body before handing it to the existing
-    // OpenAI-compatible request transformer.
-    const requestInit = init ?? (input instanceof Request ? { body: await input.text() } : undefined)
-    const body = requestInit?.body ? JSON.parse(requestInit.body) : {}
+    let body: any
+    try {
+      const raw =
+        typeof init?.body === 'string'
+          ? init.body
+          : init?.body != null || input instanceof Request
+            ? await new Request(input, init).text()
+            : ''
+      body = raw ? JSON.parse(raw) : {}
+    } catch {
+      return errorResponse(400, 'Kiro: expected a JSON request body')
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return errorResponse(400, 'Kiro: expected a JSON request object')
+    }
+    const headers = new Headers(
+      init?.headers ?? (input instanceof Request ? input.headers : undefined)
+    )
+    const session = sessionId || headers.get('x-opencode-session') || undefined
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined)
 
     logger.log('Kiro request intercepted', {
       streaming: Boolean(body.stream),
       model: this.extractModel(url) || body.model
     })
-    return this.enqueueKiroRequest(() => this.handleKiroRequest(url, requestInit, showToast))
+    return this.enqueueKiroRequest(() =>
+      this.handleKiroRequest(url, body, showToast, session, signal)
+    )
   }
 
   private async enqueueKiroRequest<T>(run: () => Promise<T>): Promise<T> {
@@ -85,11 +128,15 @@ export class RequestHandler {
 
   private async handleKiroRequest(
     url: string,
-    init: any,
-    showToast: ToastFunction
+    body: any,
+    showToast: ToastFunction,
+    sessionId?: string,
+    signal?: AbortSignal
   ): Promise<Response> {
-    const body = init?.body ? JSON.parse(init.body) : {}
-    const model = this.extractModel(url) || body.model || 'claude-sonnet-4-5'
+    const model =
+      this.extractModel(url) ||
+      (typeof body.model === 'string' && body.model) ||
+      'claude-sonnet-4-5'
     logger.log('Kiro SDK request starting', { model, streaming: Boolean(body.stream) })
     const think =
       model.endsWith('-thinking') || !!body.providerOptions?.thinkingConfig || !!body.thinkingConfig
@@ -102,31 +149,31 @@ export class RequestHandler {
     let retry = 0
     let bearerRetried = false
     let consecutiveNullAccounts = 0
+    let transientAttempt: { account: ManagedAccount; prepared: PreparedSdkRequest } | undefined
     const retryContext = this.retryStrategy.createContext()
 
     while (true) {
+      signal?.throwIfAborted()
       const check = this.retryStrategy.shouldContinue(retryContext)
       if (!check.canContinue) {
-        throw new Error(check.error)
+        return errorResponse(504, check.error ?? 'Kiro request timeout')
       }
 
       if (this.allAccountsPermanentlyUnhealthy()) {
         const reauthed = await this.triggerReauth(showToast)
-        if (!reauthed) {
-          throw new Error('All accounts are permanently unhealthy. Please re-authenticate.')
-        }
+        if (!reauthed) return errorResponse(401, SIGN_IN_REQUIRED)
         continue
       }
 
-      let acc = await this.accountSelector.selectHealthyAccount(showToast).catch(async (e) => {
-        if (e instanceof Error && e.message.includes('reauth required')) {
-          const reauthed = await this.triggerReauth(showToast)
-          if (!reauthed)
-            throw new Error('All accounts are unhealthy or rate-limited. Please re-authenticate.')
-          return null
-        }
-        throw e
-      })
+      let acc: ManagedAccount | null
+      try {
+        acc =
+          transientAttempt?.account ?? (await this.accountSelector.selectHealthyAccount(showToast))
+      } catch (e) {
+        if (!(e instanceof Error && e.message.includes('reauth required'))) throw e
+        if (!(await this.triggerReauth(showToast))) return errorResponse(401, SIGN_IN_REQUIRED)
+        continue
+      }
       if (!acc) {
         consecutiveNullAccounts++
         const backoffDelay = Math.min(1000 * Math.pow(2, consecutiveNullAccounts - 1), 10000)
@@ -135,57 +182,142 @@ export class RequestHandler {
       }
 
       consecutiveNullAccounts = 0
-      const auth = this.accountManager.toAuthDetails(acc)
-
-      const tokenResult = await this.tokenRefresher.refreshIfNeeded(acc, auth, showToast)
+      const authStartedAt = Date.now()
+      const tokenResult = await this.tokenRefresher.refreshIfNeeded(
+        acc,
+        this.accountManager.toAuthDetails(acc),
+        showToast
+      )
       if (tokenResult.shouldContinue) {
-        acc = tokenResult.account
+        if (transientAttempt && isPermanentError(acc.unhealthyReason)) transientAttempt = undefined
         await this.sleep(500)
         continue
       }
+      const auth = this.accountManager.toAuthDetails(tokenResult.account)
+      const prepStartedAt = Date.now()
 
-      const sdkPrep = this.prepareSdkRequest(init?.body, model, auth, think, budget, showToast)
+      let sdkPrep: PreparedSdkRequest
+      try {
+        sdkPrep =
+          transientAttempt?.prepared ??
+          this.prepareSdkRequest(
+            body,
+            model,
+            auth,
+            think,
+            budget,
+            showToast,
+            sessionId,
+            tokenResult.account.id
+          )
+      } catch (err) {
+        return errorResponse(400, `Kiro: ${err instanceof Error ? err.message : String(err)}`)
+      }
+      transientAttempt = undefined
+      const prepMs = Date.now() - prepStartedAt
+      const refusal = this.askHostToCompact(sdkPrep)
+      if (refusal) return refusal
 
       const apiTimestamp = this.config.enable_log_api_request ? logger.getTimestamp() : null
       if (apiTimestamp) {
         this.logSdkRequest(sdkPrep, acc, apiTimestamp)
       }
+      let closeAttempt: (() => void) | undefined
       try {
         const client = createSdkClient(
           auth,
           sdkPrep.region,
-          sdkPrep.effort,
-          sdkPrep.effortSchemaPath
+          sdkPrep.additionalModelRequestFields,
+          sessionId
         )
+        const release = acquireSdkClient(client)
+        const headersAbort = new AbortController()
+        closeAttempt = () => {
+          signal?.removeEventListener('abort', release)
+          if (!headersAbort.signal.aborted) headersAbort.abort()
+          release()
+        }
+        signal?.addEventListener('abort', release, { once: true })
         const command = new GenerateAssistantResponseCommand({
           conversationState: sdkPrep.conversationState as any,
           profileArn: sdkPrep.profileArn
         })
+        if (this.config.trace) {
+          logger.log('[PAYLOAD] Kiro SDK request', {
+            model,
+            bytes: Buffer.byteLength(JSON.stringify(command.input))
+          })
+        }
 
         const sdkRequestStartedAt = Date.now()
-        const sdkResponse = await client.send(command)
+        const headerSignal = signal
+          ? AbortSignal.any([signal, headersAbort.signal])
+          : headersAbort.signal
+        const timeout = setTimeout(
+          () => headersAbort.abort(),
+          Math.max(0, this.config.request_timeout_ms - (Date.now() - retryContext.startTime))
+        )
+        const sdkResponse = await client
+          .send(command, { abortSignal: headerSignal })
+          .finally(() => clearTimeout(timeout))
+        const headersAt = Date.now()
         logger.log('Kiro SDK response headers received', {
           model,
-          latencyMs: Date.now() - sdkRequestStartedAt
+          latencyMs: headersAt - sdkRequestStartedAt
         })
 
         if (apiTimestamp) {
           this.logSdkResponse(sdkPrep, apiTimestamp)
         }
 
-        this.handleSuccessfulRequest(acc)
-        this.usageTracker.syncUsage(acc, auth)
+        const events = sdkResponse.generateAssistantResponseResponse
+        if (this.config.usage_tracking_enabled || this.config.trace) {
+          const servedBy = tokenResult.account.id
+          const meter = createCreditMeter((credits) => {
+            if (this.config.trace) {
+              logger.log('[CREDITS] Kiro SDK response', { model, credits })
+              logger.log('[TIMING] Kiro SDK response consumed', {
+                model,
+                durationMs: Date.now() - sdkRequestStartedAt
+              })
+            }
+            this.usageTracker.recordResponse(sessionId, servedBy, credits, headersAt)
+          })
+          if (events) sdkResponse.generateAssistantResponseResponse = meter.observe(events)
+          const close = closeAttempt
+          closeAttempt = () => {
+            close()
+            meter.finish()
+          }
+        }
 
-        return await this.responseHandler.handleSdkSuccess(
+        const response = await this.responseHandler.handleSdkSuccess(
           sdkResponse,
           model,
           sdkPrep.conversationId,
           sdkPrep.streaming,
           sdkPrep.toolNameMap,
-          sdkRequestStartedAt
+          sdkRequestStartedAt,
+          closeAttempt
         )
+        if (this.config.trace) {
+          logger.log('[TIMING] Kiro SDK response headers', {
+            model,
+            authMs: prepStartedAt - authStartedAt,
+            prepMs,
+            headersMs: headersAt - sdkRequestStartedAt,
+            handoffMs: Date.now() - headersAt,
+            attempts: sdkResponse.$metadata?.attempts,
+            retryDelayMs: sdkResponse.$metadata?.totalRetryDelay
+          })
+        }
+        this.handleSuccessfulRequest(acc)
+        this.usageTracker.syncUsage(acc, auth)
+        return response
       } catch (e: any) {
-        const httpStatus = e?.$metadata?.httpStatusCode
+        closeAttempt?.()
+        signal?.throwIfAborted()
+        const httpStatus = e instanceof TransientStreamError ? 503 : e?.$metadata?.httpStatusCode
 
         if (httpStatus && apiTimestamp) {
           this.logSdkError(sdkPrep, e, acc, apiTimestamp)
@@ -199,17 +331,37 @@ export class RequestHandler {
           ) {
             bearerRetried = true
             logger.warn('403 bearer invalid on first attempt, forcing token refresh and retrying')
-            await this.tokenRefresher.forceRefresh(acc, this.accountManager.toAuthDetails(acc))
+            const outcome = await this.tokenRefresher.forceRefresh(
+              acc,
+              this.accountManager.toAuthDetails(acc)
+            )
+            if (outcome === 'refreshed') {
+              transientAttempt = { account: acc, prepared: sdkPrep }
+              continue
+            }
+            if (outcome === 'transient') {
+              return errorResponse(
+                503,
+                'Kiro: the sign-in service is temporarily unavailable; retry shortly.'
+              )
+            }
+            if (outcome === 'unchanged') {
+              return errorResponse(
+                403,
+                'Kiro: the bearer token was rejected and refreshing it returned no replacement.'
+              )
+            }
+            // A rejected refresh has already disabled the account. Try another or start sign-in.
             continue
           }
         }
 
         if (httpStatus) {
           const mockResponse = new Response(
-            JSON.stringify({ message: e.message, __type: e.name }),
+            JSON.stringify({ message: e.message, __type: e.name, reason: e.reason }),
             {
               status: httpStatus,
-              statusText: e.name || 'Error',
+              statusText: 'Kiro Error',
               headers: { 'Content-Type': 'application/json' }
             }
           )
@@ -230,29 +382,31 @@ export class RequestHandler {
             if (errorResult.forceRefresh) {
               await this.tokenRefresher.forceRefresh(acc, this.accountManager.toAuthDetails(acc))
             }
-            if (errorResult.switchAccount) {
-              continue
+            if (errorResult.backoffMs !== undefined) {
+              const started = Date.now()
+              await this.sleep(errorResult.backoffMs)
+              retryContext.startTime += Date.now() - started
+              transientAttempt = { account: acc, prepared: sdkPrep }
             }
             continue
           }
 
           const errMsg = e?.message || `Kiro Error: ${httpStatus}`
           if (/input is too long/i.test(errMsg)) {
-            return new Response(
-              JSON.stringify({
-                error: {
-                  message: 'input is too long for requested model',
-                  type: 'invalid_request_error',
-                  code: 'context_length_exceeded'
-                }
-              }),
-              {
-                status: 400,
-                headers: { 'Content-Type': 'application/json' }
-              }
+            return errorResponse(
+              400,
+              'input is too long for requested model',
+              'context_length_exceeded'
             )
           }
-          throw new Error(`Kiro Error: ${httpStatus}`)
+          if (httpStatus === 402) {
+            const counts = acc.limitCount ? ` (${acc.usedCount ?? 0}/${acc.limitCount})` : ''
+            return errorResponse(
+              402,
+              `Kiro: usage limit reached${counts}. Add another account or wait for the monthly reset.`
+            )
+          }
+          return errorResponse(httpStatus, `Kiro: ${errorResult.terminalReason || errMsg}`)
         }
 
         const networkResult = await this.errorHandler.handleNetworkError(e, { retry }, showToast)
@@ -264,13 +418,37 @@ export class RequestHandler {
           continue
         }
 
-        throw e
+        if (e?.name === 'AbortError') return errorResponse(504, 'Kiro request timeout')
+        return errorResponse(502, `Kiro: ${e instanceof Error ? e.message : String(e)}`)
       }
     }
   }
 
   private extractModel(url: string): string | null {
-    return url.match(/models\/([^/:]+)/)?.[1] || null
+    return new URL(url).pathname.match(/\/models\/([^/:]+)/)?.[1] || null
+  }
+
+  private askHostToCompact(prep: PreparedSdkRequest): Response | undefined {
+    const key = prep.conversationKey
+    if (!prep.overflow) {
+      if (key) this.overCapConversations.delete(key)
+      return
+    }
+    const { bytes, cap, tooLarge } = prep.overflow
+    if (tooLarge || !key || (this.overCapConversations.get(key) ?? 0) < Date.now()) {
+      if (key) {
+        if (this.overCapConversations.size >= 256) {
+          const oldest = this.overCapConversations.keys().next().value
+          if (oldest !== undefined) this.overCapConversations.delete(oldest)
+        }
+        this.overCapConversations.set(key, Date.now() + 30 * 60_000)
+      }
+      return errorResponse(
+        400,
+        `prompt is too long: ${bytes} bytes exceeds Kiro's ${cap} byte request size limit`,
+        'context_length_exceeded'
+      )
+    }
   }
 
   private prepareSdkRequest(
@@ -279,11 +457,16 @@ export class RequestHandler {
     auth: KiroAuthDetails,
     think: boolean,
     budget: number,
-    showToast?: (message: string, variant: 'info' | 'warning' | 'success' | 'error') => void
-  ): SdkPreparedRequest {
+    showToast?: ToastFunction,
+    sessionId?: string,
+    catalogAccountId?: string
+  ): PreparedSdkRequest {
     return transformToSdkRequest(body, model, auth, think, budget, showToast, {
       effort: this.config.effort,
-      autoEffortMapping: this.config.auto_effort_mapping
+      autoEffortMapping: this.config.auto_effort_mapping,
+      maxPayloadBytes: this.config.max_payload_bytes,
+      sessionId,
+      catalogAccountId
     })
   }
 
@@ -299,18 +482,14 @@ export class RequestHandler {
     }
   }
 
-  private logSdkRequest(prep: SdkPreparedRequest, acc: ManagedAccount, timestamp: string): void {
-    // Mirrors what the sdk-client middleware injects, so logs reflect the wire body.
-    const additionalModelRequestFields =
-      prep.effort && prep.effortSchemaPath
-        ? buildEffortRequestFields(prep.effort, prep.effortSchemaPath)
-        : undefined
+  private logSdkRequest(prep: PreparedSdkRequest, acc: ManagedAccount, timestamp: string): void {
+    const { additionalModelRequestFields } = prep
 
     logger.logApiRequest(
       {
         url: `https://q.${prep.region}.amazonaws.com/generateAssistantResponse`,
         method: 'POST',
-        headers: { 'x-amzn-kiro-agent-mode': 'vibe' },
+        headers: kiroHeaders(prep.profileArn),
         body: {
           conversationState: {
             chatTriggerType: prep.conversationState.chatTriggerType,
@@ -329,7 +508,7 @@ export class RequestHandler {
     )
   }
 
-  private logSdkResponse(prep: SdkPreparedRequest, timestamp: string): void {
+  private logSdkResponse(prep: PreparedSdkRequest, timestamp: string): void {
     logger.logApiResponse(
       {
         status: 200,
@@ -343,7 +522,7 @@ export class RequestHandler {
   }
 
   private logSdkError(
-    prep: SdkPreparedRequest,
+    prep: PreparedSdkRequest,
     error: any,
     acc: ManagedAccount,
     apiTimestamp: string

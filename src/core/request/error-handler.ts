@@ -32,6 +32,8 @@ export class ErrorHandler {
     newContext?: RequestContext
     switchAccount?: boolean
     forceRefresh?: boolean
+    terminalReason?: string
+    backoffMs?: number
   }> {
     const readBody = async (): Promise<string> => {
       try {
@@ -45,7 +47,7 @@ export class ErrorHandler {
     if (response.status === 400) {
       const reason = await readBody()
       showToast(`400: ${reason || 'unknown'}`, 'error')
-      return { shouldRetry: false }
+      return { shouldRetry: false, terminalReason: reason || 'Bad request' }
     }
 
     if (response.status === 401 && context.retry < this.config.rate_limit_max_retries) {
@@ -57,52 +59,49 @@ export class ErrorHandler {
       }
     }
 
-    if (response.status === 500) {
-      account.failCount = (account.failCount || 0) + 1
-      let errorMessage = 'Internal Server Error'
-      try {
-        const errorBody = await response.text()
-        const errorData = JSON.parse(errorBody)
-        if (errorData.message) {
-          errorMessage = errorData.message
-        } else if (errorData.Message) {
-          errorMessage = errorData.Message
-        }
-      } catch (e) {}
-
-      if (account.failCount < 5) {
-        const delay = 1000 * Math.pow(2, account.failCount - 1)
-        showToast(`500: ${errorMessage}. Retrying in ${Math.ceil(delay / 1000)}s...`, 'warning')
-        await this.sleep(delay)
-        return { shouldRetry: true }
-      } else {
-        this.accountManager.markUnhealthy(
-          account,
-          `Server Error (500) after 5 attempts: ${errorMessage}`
+    if (response.status >= 500 && response.status < 600) {
+      const reason = (await readBody()) || response.statusText || 'Server error'
+      if (context.retry < this.config.rate_limit_max_retries) {
+        const backoffMs = 1000 * Math.pow(2, context.retry)
+        showToast(
+          `${response.status}: ${reason}. Retrying in ${Math.ceil(backoffMs / 1000)}s...`,
+          'warning'
         )
-        await this.repository.batchSave(this.accountManager.getAccounts())
-        showToast(`500: ${errorMessage}. Marking account as unhealthy and switching...`, 'warning')
-        return { shouldRetry: true, switchAccount: true }
+        return {
+          shouldRetry: true,
+          newContext: { ...context, retry: context.retry + 1 },
+          backoffMs
+        }
       }
+      const terminalReason = `${reason}. Persistent server error, please retry shortly.`
+      showToast(`${response.status}: ${terminalReason}`, 'error')
+      return { shouldRetry: false, terminalReason }
     }
 
     if (response.status === 429) {
       const w = parseInt(response.headers.get('retry-after') || '60') * 1000
       this.accountManager.markRateLimited(account, w)
       await this.repository.batchSave(this.accountManager.getAccounts())
+      if (context.retry >= this.config.rate_limit_max_retries) {
+        return {
+          shouldRetry: false,
+          terminalReason: `Rate limited. The server asked for ${Math.ceil(w / 1000)}s. Add a second Kiro account or retry shortly.`
+        }
+      }
+      const newContext = { ...context, retry: context.retry + 1 }
       const count = this.accountManager.getAccountCount()
       if (count > 1) {
-        return { shouldRetry: true, switchAccount: true }
+        return { shouldRetry: true, switchAccount: true, newContext }
       }
       showToast(`429: Rate limited. Waiting ${Math.ceil(w / 1000)}s...`, 'warning')
       await this.sleep(w)
-      return { shouldRetry: true }
+      return { shouldRetry: true, newContext }
     }
 
     if (response.status === 402 || response.status === 403) {
       let errorReason = response.status === 402 ? 'Quota' : 'Forbidden'
       let isPermanent = false
-      const errorBody = await response.text()
+      const errorBody = await response.clone().text()
       const errorData = (() => {
         try {
           return JSON.parse(errorBody)
@@ -114,7 +113,7 @@ export class ErrorHandler {
         errorReason = errorData.message
       }
       if (errorData?.reason === 'INVALID_MODEL_ID') {
-        throw new Error(`Invalid model: ${errorData.message}`)
+        return { shouldRetry: false, terminalReason: `Invalid model: ${errorReason}` }
       }
       if (errorData?.reason === 'TEMPORARILY_SUSPENDED') {
         errorReason = 'Account Suspended'
@@ -162,12 +161,12 @@ export class ErrorHandler {
       }
 
       showToast(`${response.status}: ${errorReason}`, 'error')
-      return { shouldRetry: false }
+      return { shouldRetry: false, terminalReason: errorReason }
     }
 
     const reason = await readBody()
     showToast(`${response.status}: ${reason || response.statusText}`, 'error')
-    return { shouldRetry: false }
+    return { shouldRetry: false, terminalReason: reason || response.statusText }
   }
 
   async handleNetworkError(

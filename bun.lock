@@ -8,7 +8,7 @@
         "@ai-sdk/provider": "3.0.8",
         "@aws/codewhisperer-streaming-client": "^1.0.34",
         "@opencode/plugin": "^2.0.18",
-        "kiro-acp-ai-provider": "3.2.0",
+        "kiro-acp-ai-provider": "3.3.2",
         "libsql": "^0.5.29",
         "proper-lockfile": "^4.1.2",
         "zod": "^3.24.0",
@@ -494,7 +494,7 @@
 
     "jws": ["jws@4.0.1", "", { "dependencies": { "jwa": "^2.0.1", "safe-buffer": "^5.0.1" } }, "sha512-EKI/M/yqPncGUUh44xz0PxSidXFr/+r0pA70+gIYhjv+et7yxM+s29Y+VGDkovRofQem0fs7Uvf4+YmAdyRduA=="],
 
-    "kiro-acp-ai-provider": ["kiro-acp-ai-provider@3.2.0", "", { "peerDependencies": { "@ai-sdk/provider": ">=3.0.0" } }, "sha512-N5R3ErRnzrYFzDRy7sedhQfhx2GZK4yRyW6nLXcDmIs+kyVzj94KIiTrSyhO4DJqKojYFGCI/LiJQy4Bkr9hSw=="],
+    "kiro-acp-ai-provider": ["kiro-acp-ai-provider@3.3.2", "", { "peerDependencies": { "@ai-sdk/provider": ">=3.0.0" } }, "sha512-jAAUNHGOmJ8HBf9f9rV+IAs6EaZGsCa3DaAfNl+yXhTUpFMdg1Q4ZxfG5WG5U5HtUbQDUJdM/pmG6fRnhSOlhA=="],
 
     "libsql": ["libsql@0.5.29", "", { "dependencies": { "@neon-rs/load": "^0.0.4", "detect-libc": "2.0.2" }, "optionalDependencies": { "@libsql/darwin-arm64": "0.5.29", "@libsql/darwin-x64": "0.5.29", "@libsql/linux-arm-gnueabihf": "0.5.29", "@libsql/linux-arm-musleabihf": "0.5.29", "@libsql/linux-arm64-gnu": "0.5.29", "@libsql/linux-arm64-musl": "0.5.29", "@libsql/linux-x64-gnu": "0.5.29", "@libsql/linux-x64-musl": "0.5.29", "@libsql/win32-x64-msvc": "0.5.29" }, "os": [ "linux", "win32", "darwin", ], "cpu": [ "arm", "x64", "arm64", ] }, "sha512-8lMP8iMgiBzzoNbAPQ59qdVcj6UaE/Vnm+fiwX4doX4Narook0a4GPKWBEv+CR8a1OwbfkgL18uBfBjWdF0Fzg=="],
 

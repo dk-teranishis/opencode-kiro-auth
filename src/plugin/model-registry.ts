@@ -1,5 +1,8 @@
-import { getSupportedEffortLevels, supportsEffort, THINKING_BUDGETS } from './effort.js'
+import type { Effort } from './config/schema.js'
+import { THINKING_BUDGETS } from './effort.js'
+import type { ModelCatalog } from './model-catalog.js'
 import { resolveKiroModel } from './models.js'
+import { getRequestFieldsProfile } from './request-fields-profile.js'
 
 type Modalities = {
   input: Array<'text' | 'image' | 'pdf'>
@@ -65,7 +68,7 @@ const MODEL_SPECS: Record<string, ModelSpec> = {
   'claude-sonnet-5-5': {
     name: 'Claude Sonnet 5.5',
     rate: '1.3x',
-    limit: CONTEXT_1M,
+    limit: { context: 1000000, output: 128000 },
     modalities: MULTIMODAL,
     effort: 'companion'
   },
@@ -134,6 +137,13 @@ const MODEL_SPECS: Record<string, ModelSpec> = {
     modalities: MULTIMODAL,
     effort: 'companion'
   },
+  'claude-fable-5-2': {
+    name: 'Claude Fable 5.2',
+    rate: '6x',
+    limit: CONTEXT_1M,
+    modalities: MULTIMODAL,
+    effort: 'companion'
+  },
   // OpenAI GPT-5.6
   'gpt-5.6-sol': {
     name: 'GPT-5.6 Sol',
@@ -155,6 +165,26 @@ const MODEL_SPECS: Record<string, ModelSpec> = {
     limit: { context: 272000, output: 64000 },
     modalities: TEXT_ONLY,
     effort: 'native'
+  },
+  'gpt-6-luna': {
+    name: 'GPT 6 Luna',
+    rate: '0.2x',
+    limit: CONTEXT_1M,
+    modalities: TEXT_IMAGE,
+    effort: 'native'
+  },
+  'gpt-6.2-astra': {
+    name: 'GPT 6.2 Astra',
+    rate: '7.2x',
+    limit: CONTEXT_1M,
+    modalities: TEXT_IMAGE,
+    effort: 'native'
+  },
+  'amazon-ergo': {
+    name: 'Amazon Ergo',
+    rate: '1.2x',
+    limit: CONTEXT_1M,
+    modalities: TEXT_ONLY
   },
 
   // Open weight models
@@ -182,6 +212,12 @@ const MODEL_SPECS: Record<string, ModelSpec> = {
     rate: '0.05x',
     limit: { context: 256000, output: 64000 },
     modalities: TEXT_ONLY
+  },
+  'kimi-k3': {
+    name: 'Kimi K3',
+    rate: '2.4x',
+    limit: { context: 1000000, output: 131072 },
+    modalities: TEXT_IMAGE
   }
 }
 
@@ -191,10 +227,10 @@ const MODEL_SPECS: Record<string, ModelSpec> = {
  * Levels come from the model's own effort capabilities, so xhigh only appears on
  * models that accept it and the budgets stay in step with budgetToEffort.
  */
-function buildVariants(kiroModel: string): Record<string, unknown> {
+function buildVariants(levels: readonly Effort[]): Record<string, unknown> {
   const variants: Record<string, unknown> = {}
 
-  for (const level of getSupportedEffortLevels(kiroModel)) {
+  for (const level of levels) {
     variants[level] = { thinkingConfig: { thinkingBudget: THINKING_BUDGETS[level] } }
   }
 
@@ -210,23 +246,26 @@ function buildVariants(kiroModel: string): Record<string, unknown> {
  * plugin emits (see streaming/openai-converter.ts). Without them OpenCode
  * silently drops every reasoning chunk and no thinking block is rendered.
  */
-export function buildModelRegistry(): Record<string, unknown> {
+export function buildModelRegistry(catalog?: ModelCatalog): Record<string, unknown> {
   const models: Record<string, unknown> = {}
 
   for (const [modelID, spec] of Object.entries(MODEL_SPECS)) {
+    const kiroModel = resolveKiroModel(modelID)
+    const caps = catalog?.get(kiroModel)
+    const profile = getRequestFieldsProfile(kiroModel, caps)
+    const input = caps?.inputTypes?.length ? [...caps.inputTypes] : spec.modalities.input
+    // The catalog can omit PDF even when Kiro accepts it via DocumentBlock.
+    if (spec.modalities.input.includes('pdf') && !input.includes('pdf')) input.push('pdf')
     const base: Record<string, unknown> = {
       name: `${spec.name} (${spec.rate})`,
-      limit: spec.limit,
-      modalities: spec.modalities
+      limit: {
+        context: caps?.maxInputTokens ?? spec.limit.context,
+        output: caps?.maxOutputTokens ?? spec.limit.output
+      },
+      modalities: { input, output: spec.modalities.output }
     }
 
-    if (!spec.effort) {
-      models[modelID] = base
-      continue
-    }
-
-    const kiroModel = resolveKiroModel(modelID)
-    if (!supportsEffort(kiroModel)) {
+    if (!profile.levels.length && spec.effort !== 'companion') {
       models[modelID] = base
       continue
     }
@@ -234,10 +273,10 @@ export function buildModelRegistry(): Record<string, unknown> {
     const reasoning = {
       reasoning: true,
       interleaved: { field: 'reasoning_content' },
-      variants: buildVariants(kiroModel)
+      variants: buildVariants(profile.acceptsBlock ? profile.levels : [])
     }
 
-    if (spec.effort === 'native') {
+    if (spec.effort !== 'companion') {
       models[modelID] = { ...base, ...reasoning }
       continue
     }

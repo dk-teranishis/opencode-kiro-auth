@@ -1,12 +1,14 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+import lockfile from 'proper-lockfile'
 import * as logger from '../logger'
+import { writeAtomicJson } from './atomic-json'
 import {
   AccountSelectionStrategySchema,
   DEFAULT_CONFIG,
   KiroConfigSchema,
-  RegionSchema,
+  ServiceRegionSchema,
   TransportSchema,
   type KiroConfig
 } from './schema'
@@ -25,14 +27,31 @@ export function getUserConfigPath(): string {
 }
 
 function ensureUserConfigTemplate(): void {
-  const path = getUserConfigPath()
-  if (!existsSync(path)) {
+  let path = getUserConfigPath()
+  try {
+    mkdirSync(dirname(path), { recursive: true })
+    // Resolve an existing symlink so replacement updates the user's file, not the link.
+    if (existsSync(path)) path = realpathSync(path)
+    const release = lockfile.lockSync(path, { realpath: false })
     try {
-      mkdirSync(dirname(path), { recursive: true })
-      writeFileSync(path, JSON.stringify(DEFAULT_CONFIG, null, 2), 'utf-8')
-      logger.log(`Created default config template at ${path}`)
-    } catch (error) {
-      logger.warn(`Failed to create config template at ${path}: ${String(error)}`)
+      const current: unknown = existsSync(path) ? JSON.parse(readFileSync(path, 'utf-8')) : {}
+      if (!current || typeof current !== 'object' || Array.isArray(current)) return
+      const missing = Object.entries(DEFAULT_CONFIG).filter(
+        ([key]) =>
+          key !== 'auth_server_port_start' &&
+          key !== 'auth_server_port_range' &&
+          !Object.hasOwn(current, key)
+      )
+      if (missing.length === 0) return
+      writeAtomicJson(path, { ...current, ...Object.fromEntries(missing) })
+      logger.log(`Added missing defaults to ${path}`, { settings: missing.map(([key]) => key) })
+    } finally {
+      release()
+    }
+  } catch (error) {
+    // The normal loader reports malformed JSON; a competing startup holds the lock.
+    if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== 'ELOCKED') {
+      logger.warn(`Failed to append config defaults at ${path}: ${String(error)}`)
     }
   }
 }
@@ -56,6 +75,18 @@ function loadConfigFile(path: string): Partial<KiroConfig> | null {
       const issues = result.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join(', ')
       logger.warn(`Config validation error at ${path}: ${issues}`)
       return null
+    }
+
+    if (
+      Object.hasOwn(rawConfig, 'default_region') &&
+      rawConfig.default_region !== result.data.default_region
+    ) {
+      logger.warn(
+        `Config at ${path}: unsupported default_region; using "${result.data.default_region}"`,
+        {
+          requested: rawConfig.default_region
+        }
+      )
     }
 
     return result.data
@@ -102,6 +133,16 @@ function parseNumberEnv(value: string | undefined, fallback: number): number {
 
 function applyEnvOverrides(config: KiroConfig): KiroConfig {
   const env = process.env
+  const requestedRegion = env.KIRO_DEFAULT_REGION
+  const defaultRegion =
+    requestedRegion === undefined
+      ? config.default_region
+      : ServiceRegionSchema.catch('us-east-1').parse(requestedRegion)
+  if (requestedRegion !== undefined && requestedRegion !== defaultRegion) {
+    logger.warn(
+      `KIRO_DEFAULT_REGION="${requestedRegion}" is not a region Kiro serves; using "${defaultRegion}"`
+    )
+  }
 
   return {
     ...config,
@@ -112,9 +153,7 @@ function applyEnvOverrides(config: KiroConfig): KiroConfig {
         )
       : config.account_selection_strategy,
 
-    default_region: env.KIRO_DEFAULT_REGION
-      ? RegionSchema.catch('us-east-1').parse(env.KIRO_DEFAULT_REGION)
-      : config.default_region,
+    default_region: defaultRegion,
 
     rate_limit_retry_delay_ms: parseNumberEnv(
       env.KIRO_RATE_LIMIT_RETRY_DELAY_MS,
@@ -157,6 +196,12 @@ function applyEnvOverrides(config: KiroConfig): KiroConfig {
       env.KIRO_USAGE_TRACKING_ENABLED,
       config.usage_tracking_enabled
     ),
+
+    show_usage_in_model_name: parseBooleanEnv(
+      env.KIRO_SHOW_USAGE_IN_MODEL_NAME,
+      config.show_usage_in_model_name
+    ),
+    trace: parseBooleanEnv(env.KIRO_TRACE, config.trace),
 
     enable_log_api_request: parseBooleanEnv(
       env.KIRO_ENABLE_LOG_API_REQUEST,

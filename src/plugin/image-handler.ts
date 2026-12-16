@@ -5,106 +5,81 @@ interface UnifiedImage {
 
 const MAX_KIRO_IMAGES = 4
 const MAX_KIRO_IMAGE_BYTES = 3_750_000
+const IMAGE_FORMATS = new Set(['gif', 'jpeg', 'png', 'webp'])
 
-interface KiroImage {
+export interface KiroImage {
   format: string
-  source: {
-    bytes: Uint8Array
+  source: { bytes: Uint8Array }
+}
+
+export function parseAttachmentDataUrl(url: unknown): UnifiedImage | undefined {
+  if (typeof url !== 'string') return
+  const match = /^data:([^;,]*)(?:;[^,]*)?;base64,/i.exec(url)
+  if (match && match[0].length < url.length) {
+    return { mediaType: match[1]!.toLowerCase(), data: url.slice(match[0].length) }
   }
 }
 
-interface ImageConversionResult {
-  images: KiroImage[]
-  omitted: number
-}
-
-/** Decode base64 to a plain Uint8Array (NOT Buffer) to avoid Buffer.toJSON() trap. */
-function base64ToUint8Array(b64: string): Uint8Array {
-  const bin = atob(b64)
-  const arr = new Uint8Array(bin.length)
-  for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i)
-  return arr
-}
-
-function extractImagesFromAnthropicFormat(content: any[]): UnifiedImage[] {
-  const images: UnifiedImage[] = []
-
-  for (const item of content) {
-    if (item.type === 'image' && item.source?.type === 'base64') {
-      images.push({
-        mediaType: item.source.media_type || 'image/jpeg',
-        data: item.source.data
-      })
-    }
+export function decodeAttachment(data: string): Uint8Array | undefined {
+  try {
+    return Uint8Array.from(atob(data), (char) => char.charCodeAt(0))
+  } catch {
+    return undefined
   }
-
-  return images
 }
 
-function extractImagesFromOpenAI(content: any[]): UnifiedImage[] {
-  const images: UnifiedImage[] = []
-
-  for (const item of content) {
-    if (item.type === 'image_url' && item.image_url?.url) {
-      const url = item.image_url.url
-
-      if (url.startsWith('data:')) {
-        try {
-          const [header, data] = url.split(',', 2)
-          if (!data) continue
-
-          const mediaType = header.split(';')[0].replace('data:', '')
-
-          images.push({
-            mediaType: mediaType || 'image/jpeg',
-            data: data
-          })
-        } catch (e) {
-          continue
-        }
-      }
-    }
+function imageFormat(bytes: Uint8Array): string | undefined {
+  const starts = (...signature: number[]) => signature.every((byte, index) => bytes[index] === byte)
+  if (starts(0x89, 0x50, 0x4e, 0x47)) return 'png'
+  if (starts(0xff, 0xd8, 0xff)) return 'jpeg'
+  if (starts(0x47, 0x49, 0x46)) return 'gif'
+  if (
+    starts(0x52, 0x49, 0x46, 0x46) &&
+    [0x57, 0x45, 0x42, 0x50].every((b, i) => bytes[i + 8] === b)
+  ) {
+    return 'webp'
   }
-
-  return images
 }
 
 export function extractAllImages(content: any): UnifiedImage[] {
   if (!Array.isArray(content)) return []
-
-  return [...extractImagesFromAnthropicFormat(content), ...extractImagesFromOpenAI(content)]
+  return content.flatMap((part) => {
+    if (
+      part?.type === 'image' &&
+      part.source?.type === 'base64' &&
+      typeof part.source.data === 'string'
+    ) {
+      return [{ mediaType: part.source.media_type ?? 'image/jpeg', data: part.source.data }]
+    }
+    if (part?.type === 'image_url') {
+      const parsed = parseAttachmentDataUrl(part.image_url?.url)
+      if (parsed) return [parsed]
+    }
+    return []
+  })
 }
 
-export function convertImagesToKiroFormat(images: UnifiedImage[]): ImageConversionResult {
-  const selected: UnifiedImage[] = []
-  let totalBase64Chars = 0
-
-  for (const img of images) {
-    if (selected.length >= MAX_KIRO_IMAGES) break
-    if (totalBase64Chars + img.data.length > MAX_KIRO_IMAGE_BYTES) break
-    selected.push(img)
-    totalBase64Chars += img.data.length
+export function convertImagesToKiroFormat(input: UnifiedImage[]): {
+  images: KiroImage[]
+  omitted: number
+} {
+  const images: KiroImage[] = []
+  let totalBytes = 0
+  for (const image of input) {
+    if (images.length >= MAX_KIRO_IMAGES) break
+    const bytes = decodeAttachment(image.data)
+    if (!bytes?.length || totalBytes + bytes.length > MAX_KIRO_IMAGE_BYTES) continue
+    const declared = /^image\/([^;\s]+)/i.exec(image.mediaType)?.[1]?.toLowerCase()
+    const format = imageFormat(bytes) ?? (declared === 'jpg' ? 'jpeg' : declared)
+    if (!format || !IMAGE_FORMATS.has(format)) continue
+    images.push({ format, source: { bytes } })
+    totalBytes += bytes.length
   }
-
-  return {
-    images: selected.map((img) => {
-      const format = img.mediaType.split('/')[1] || 'png'
-      return { format, source: { bytes: base64ToUint8Array(img.data) } }
-    }),
-    omitted: images.length - selected.length
-  }
+  return { images, omitted: input.length - images.length }
 }
 
 export function extractTextFromParts(parts: any[]): string {
-  const textParts: string[] = []
-
-  for (const part of parts) {
-    if (part.text && typeof part.text === 'string') {
-      textParts.push(part.text)
-    } else if (part.type === 'text' && part.text) {
-      textParts.push(part.text)
-    }
-  }
-
-  return textParts.join('')
+  return parts
+    .map((part) => (part?.type === 'text' && typeof part.text === 'string' ? part.text : ''))
+    .join('')
 }

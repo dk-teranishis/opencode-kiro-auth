@@ -1,12 +1,15 @@
 import { KIRO_CONSTANTS } from '../../constants.js'
-import {
-  convertImagesToKiroFormat,
-  extractAllImages,
-  extractTextFromParts
-} from '../../plugin/image-handler.js'
+import { attachParts, type KiroDocument } from '../../plugin/document-handler.js'
+import { extractTextFromParts } from '../../plugin/image-handler.js'
 import type { CodeWhispererMessage } from '../../plugin/types'
 import { getContentText } from './message-transformer.js'
 import { deduplicateToolResults } from './tool-transformer.js'
+
+export type WireMessage = CodeWhispererMessage & {
+  userInputMessage?: NonNullable<CodeWhispererMessage['userInputMessage']> & {
+    documents?: KiroDocument[]
+  }
+}
 
 /**
  * Collapse agentic loop sequences in the built history.
@@ -18,10 +21,10 @@ import { deduplicateToolResults } from './tool-transformer.js'
  * Strips text from intermediate ASST(toolUses)→USER(toolResults) pairs, keeping only the
  * first assistant text and all tool_use/tool_result pairs.
  */
-export function collapseAgenticLoops(history: CodeWhispererMessage[]): CodeWhispererMessage[] {
+export function collapseAgenticLoops(history: WireMessage[]): WireMessage[] {
   if (history.length < 4) return history
 
-  const result: CodeWhispererMessage[] = []
+  const result: WireMessage[] = []
   let i = 0
 
   while (i < history.length) {
@@ -83,8 +86,8 @@ export function buildHistory(
   msgs: any[],
   resolved: string,
   includeThinkingTags = true
-): CodeWhispererMessage[] {
-  let history: CodeWhispererMessage[] = []
+): WireMessage[] {
+  const history: WireMessage[] = []
   for (let i = 0; i < msgs.length - 1; i++) {
     const m = msgs[i]
     if (!m) continue
@@ -105,14 +108,7 @@ export function buildHistory(
           }
         }
 
-        const unifiedImages = extractAllImages(m.content)
-        if (unifiedImages.length > 0) {
-          const { images, omitted } = convertImagesToKiroFormat(unifiedImages)
-          uim.images = images
-          if (omitted > 0) {
-            uim.content += `\n\n[${omitted} image(s) omitted due to API limits]`
-          }
-        }
+        attachParts(uim, m.content)
       } else {
         uim.content = getContentText(m)
       }
@@ -143,7 +139,7 @@ export function buildHistory(
         history.push({ assistantResponseMessage: { content: '[system: conversation continues]' } })
       history.push({
         userInputMessage: {
-          content: 'Tool results provided.',
+          content: '',
           modelId: resolved,
           origin: KIRO_CONSTANTS.ORIGIN_AI_EDITOR,
           userInputMessageContext: { toolResults: deduplicateToolResults(trs) }
@@ -199,28 +195,6 @@ export function buildHistory(
     }
   }
   return collapseAgenticLoops(history)
-}
-
-export function injectSystemPrompt(
-  history: CodeWhispererMessage[],
-  system: string | undefined,
-  resolved: string
-): CodeWhispererMessage[] {
-  if (!system) return history
-  const firstUserMsg = history.find((h) => !!h.userInputMessage)
-  if (firstUserMsg && firstUserMsg.userInputMessage) {
-    const oldContent = firstUserMsg.userInputMessage.content || ''
-    firstUserMsg.userInputMessage.content = `${system}\n\n${oldContent}`
-  } else {
-    history.unshift({
-      userInputMessage: {
-        content: system,
-        modelId: resolved,
-        origin: KIRO_CONSTANTS.ORIGIN_AI_EDITOR
-      }
-    })
-  }
-  return history
 }
 
 export function historyHasToolCalling(history: CodeWhispererMessage[]): boolean {

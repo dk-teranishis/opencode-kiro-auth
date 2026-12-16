@@ -12,3 +12,10 @@ export function isPermanentError(reason?: string): boolean {
     reason.includes('Account Suspended')
   )
 }
+
+/** Server-side failures delivered after the SDK has received response headers. */
+export function isTransientStreamError(reason?: string): boolean {
+  return /model_temporarily_unavailable|temporarily unavailable|service (?:is )?unavailable|service_?unavailable|throttl|too many requests|slow down|try again later|internal_?server_?exception|modelstreamerror/i.test(
+    reason ?? ''
+  )
+}

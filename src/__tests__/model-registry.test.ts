@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { SUPPORTED_MODELS } from '../constants.js'
 import type { Effort } from '../plugin/config/schema.js'
 import { budgetToEffort, THINKING_BUDGETS } from '../plugin/effort.js'
+import { parseModelCatalog } from '../plugin/model-catalog.js'
 import { buildModelRegistry } from '../plugin/model-registry.js'
 import { resolveKiroModel } from '../plugin/models.js'
 
@@ -12,8 +13,12 @@ const XHIGH_MODELS = [
   'claude-opus-4-7-thinking',
   'claude-opus-4-8-thinking',
   'claude-opus-5-thinking',
-  'claude-sonnet-5-thinking'
+  'claude-opus-5-5-thinking',
+  'claude-sonnet-5-thinking',
+  'claude-sonnet-5-5-thinking',
+  'claude-fable-5-2-thinking'
 ]
+const GPT_MODELS = ['gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-6-luna', 'gpt-6.2-astra']
 
 describe('model registry', () => {
   test('every advertised model is resolvable to a Kiro model ID', () => {
@@ -30,15 +35,19 @@ describe('model registry', () => {
         'claude-opus-4-7-thinking',
         'claude-opus-4-8-thinking',
         'claude-opus-5-thinking',
+        'claude-opus-5-5-thinking',
         'claude-sonnet-4-5-thinking',
         'claude-sonnet-4-6-thinking',
-        'claude-sonnet-5-thinking'
+        'claude-sonnet-5-thinking',
+        'claude-sonnet-5-5-thinking',
+        'claude-fable-5-1-thinking',
+        'claude-fable-5-2-thinking'
       ].sort()
     )
   })
 
-  test('advertises GPT-5.6 tiers with their native reasoning contract', () => {
-    for (const id of ['gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna']) {
+  test('advertises GPT tiers with their native reasoning contract', () => {
+    for (const id of GPT_MODELS) {
       expect(registry[id].reasoning).toBe(true)
       expect(registry[id].interleaved).toEqual({ field: 'reasoning_content' })
       expect(registry[id].variants).toBeDefined()
@@ -58,7 +67,7 @@ describe('model registry', () => {
 
     test('models without a reasoning contract declare neither', () => {
       for (const [id, model] of Object.entries(registry)) {
-        if (id.endsWith('-thinking') || id.startsWith('gpt-5.6-')) continue
+        if (id.endsWith('-thinking') || GPT_MODELS.includes(id)) continue
         expect(model.reasoning).toBeUndefined()
         expect(model.interleaved).toBeUndefined()
       }
@@ -101,5 +110,35 @@ describe('model registry', () => {
     expect(registry['claude-opus-5-thinking'].modalities).toEqual(
       registry['claude-opus-5'].modalities
     )
+  })
+
+  test('advertises the new models and corrected Sonnet 5.5 output limit', () => {
+    expect(registry['claude-sonnet-5-5-thinking'].limit.output).toBe(128000)
+    expect(registry['kimi-k3'].limit).toEqual({ context: 1000000, output: 131072 })
+    expect(registry['kimi-k3'].modalities.input).toEqual(['text', 'image'])
+    expect(registry['amazon-ergo'].modalities.input).toEqual(['text'])
+  })
+
+  test('overlays catalog limits, modalities and variants without dropping the companion', () => {
+    const catalog = parseModelCatalog({
+      models: [
+        {
+          modelId: 'claude-fable-5.2',
+          tokenLimits: { maxInputTokens: 986000, maxOutputTokens: 62000 },
+          supportedInputTypes: ['TEXT'],
+          additionalModelRequestFieldsSchema: {
+            properties: { output_config: { properties: { effort: { enum: ['max', 'medium'] } } } }
+          }
+        }
+      ]
+    })
+    const models = buildModelRegistry(catalog) as typeof registry
+    const base = models['claude-fable-5-2']
+    const companion = models['claude-fable-5-2-thinking']
+    expect(base.limit).toEqual({ context: 986000, output: 62000 })
+    expect(base.modalities.input).toEqual(['text', 'pdf'])
+    expect(base.variants).toBeUndefined()
+    expect(companion.limit).toEqual(base.limit)
+    expect(Object.keys(companion.variants)).toEqual(['medium', 'max'])
   })
 })

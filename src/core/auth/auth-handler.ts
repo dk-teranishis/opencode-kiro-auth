@@ -1,5 +1,8 @@
 import type { AccountRepository } from '../../infrastructure/database/account-repository.js'
+import { isPermanentError } from '../../plugin/health.js'
 import * as logger from '../../plugin/logger.js'
+import { kiroDb } from '../../plugin/storage/sqlite.js'
+import type { ManagedAccount } from '../../plugin/types.js'
 import { summarizeUsage } from '../../plugin/usage.js'
 import { UsageTracker } from '../account/usage-tracker.js'
 import { IdcAuthMethod } from './idc-auth-method.js'
@@ -51,6 +54,22 @@ export class AuthHandler {
     if (this.startupUsageFetched) return
     this.startupUsageFetched = true
 
+    const now = Date.now()
+    const accounts = (this.accountManager.getAccounts() as ManagedAccount[]).filter(
+      (acc) =>
+        acc.isHealthy ||
+        (acc.accessToken &&
+          acc.refreshToken &&
+          (acc.authMethod !== 'idc' || acc.profileArn) &&
+          !isPermanentError(acc.unhealthyReason) &&
+          /quota|usage limit|reached the limit|monthly_request_count/i.test(
+            acc.unhealthyReason ?? ''
+          ) &&
+          (acc.recoveryTime ?? 0) <= now &&
+          acc.rateLimitResetTime <= now)
+    )
+    if (!accounts.length || !kiroDb.acquireUsageSyncLock()) return
+
     const { syncFromKiroCli } = await import('../../plugin/sync/kiro-cli.js')
     const tokenRefresher = new TokenRefresher(
       this.config,
@@ -61,15 +80,14 @@ export class AuthHandler {
     const usageTracker = new UsageTracker(this.config, this.accountManager, this.repository)
     const toast: ToastFunction = showToast ?? (() => {})
 
-    for (const acc of this.accountManager.getAccounts()) {
-      if (!acc.isHealthy) continue
+    for (const acc of accounts) {
       try {
-        const { account: usable } = await tokenRefresher.refreshIfNeeded(
+        const { account: usable, shouldContinue } = await tokenRefresher.refreshIfNeeded(
           acc,
           this.accountManager.toAuthDetails(acc),
           toast
         )
-        if (!usable.isHealthy) continue
+        if (shouldContinue || isPermanentError(usable.unhealthyReason)) continue
         await usageTracker.syncNow(usable, this.accountManager.toAuthDetails(usable))
       } catch (e) {
         logger.warn('Startup usage fetch failed; keeping stored value', {
@@ -124,24 +142,24 @@ export class AuthHandler {
           label: 'AWS Builder ID / IAM Identity Center',
           type: 'oauth' as const,
           form: [
-          {
-            type: 'string' as const,
-            key: 'start_url',
-            description: configStartUrl
-              ? `IAM Identity Center Start URL (current: ${configStartUrl}, leave blank to keep)`
-              : 'IAM Identity Center Start URL (leave blank for AWS Builder ID)',
-            placeholder: 'https://your-company.awsapps.com/start',
-            format: 'uri' as const
-          },
-          {
-            type: 'string' as const,
-            key: 'idc_region',
-            description:
-              configRegion && configRegion !== 'us-east-1'
-                ? `IAM Identity Center region (sso_region) (current: ${configRegion}, leave blank to keep)`
-                : 'IAM Identity Center region (sso_region) (leave blank for us-east-1)',
-            placeholder: 'us-east-1'
-          }
+            {
+              type: 'string' as const,
+              key: 'start_url',
+              description: configStartUrl
+                ? `IAM Identity Center Start URL (current: ${configStartUrl}, leave blank to keep)`
+                : 'IAM Identity Center Start URL (leave blank for AWS Builder ID)',
+              placeholder: 'https://your-company.awsapps.com/start',
+              format: 'uri' as const
+            },
+            {
+              type: 'string' as const,
+              key: 'idc_region',
+              description:
+                configRegion && configRegion !== 'us-east-1'
+                  ? `IAM Identity Center region (sso_region) (current: ${configRegion}, leave blank to keep)`
+                  : 'IAM Identity Center region (sso_region) (leave blank for us-east-1)',
+              placeholder: 'us-east-1'
+            }
           ]
         },
         authorize: (inputs: any) => idcMethod.authorize(inputs, 'builder-id')
@@ -153,34 +171,34 @@ export class AuthHandler {
           label: 'IAM Identity Center with Profile ARN',
           type: 'oauth' as const,
           form: [
-          {
-            type: 'string' as const,
-            key: 'start_url',
-            description: configStartUrl
-              ? `IAM Identity Center Start URL (current: ${configStartUrl}, leave blank to keep)`
-              : 'IAM Identity Center Start URL (leave blank for AWS Builder ID)',
-            placeholder: 'https://your-company.awsapps.com/start',
-            format: 'uri' as const
-          },
-          {
-            type: 'string' as const,
-            key: 'idc_region',
-            description:
-              configRegion && configRegion !== 'us-east-1'
-                ? `IAM Identity Center region (sso_region) (current: ${configRegion}, leave blank to keep)`
-                : 'IAM Identity Center region (sso_region) (leave blank for us-east-1)',
-            placeholder: 'us-east-1'
-          },
-          {
-            type: 'string' as const,
-            key: 'profile_arn',
-            description: this.config.idc_profile_arn
-              ? `Profile ARN (current: ${this.config.idc_profile_arn}, leave blank to keep)`
-              : 'Profile ARN (e.g. arn:aws:codewhisperer:eu-central-1:428597928572:profile/HE7XVERQ9VXW)',
-            placeholder: 'arn:aws:codewhisperer:us-east-1:123456789012:profile/XXXXXXXXXX',
-            required: !this.config.idc_profile_arn,
-            pattern: '^arn:aws:(codewhisperer|qdeveloper):'
-          }
+            {
+              type: 'string' as const,
+              key: 'start_url',
+              description: configStartUrl
+                ? `IAM Identity Center Start URL (current: ${configStartUrl}, leave blank to keep)`
+                : 'IAM Identity Center Start URL (leave blank for AWS Builder ID)',
+              placeholder: 'https://your-company.awsapps.com/start',
+              format: 'uri' as const
+            },
+            {
+              type: 'string' as const,
+              key: 'idc_region',
+              description:
+                configRegion && configRegion !== 'us-east-1'
+                  ? `IAM Identity Center region (sso_region) (current: ${configRegion}, leave blank to keep)`
+                  : 'IAM Identity Center region (sso_region) (leave blank for us-east-1)',
+              placeholder: 'us-east-1'
+            },
+            {
+              type: 'string' as const,
+              key: 'profile_arn',
+              description: this.config.idc_profile_arn
+                ? `Profile ARN (current: ${this.config.idc_profile_arn}, leave blank to keep)`
+                : 'Profile ARN (e.g. arn:aws:codewhisperer:eu-central-1:428597928572:profile/HE7XVERQ9VXW)',
+              placeholder: 'arn:aws:codewhisperer:us-east-1:123456789012:profile/XXXXXXXXXX',
+              required: !this.config.idc_profile_arn,
+              pattern: '^arn:aws:(codewhisperer|qdeveloper):'
+            }
           ]
         },
         authorize: (inputs: any) => idcMethod.authorize(inputs, 'profile-arn')

@@ -1,9 +1,15 @@
 import { restoreToolName } from '../../infrastructure/transformers/tool-transformer.js'
+import { isTransientStreamError } from '../../plugin/health.js'
+import * as logger from '../../plugin/logger.js'
 import { parseEventStream } from '../../plugin/response'
+import {
+  guardStreamIdle,
+  StreamIdleError,
+  type IdleWatchdogOptions
+} from '../../plugin/streaming/idle-watchdog.js'
 import { transformKiroStream } from '../../plugin/streaming/index.js'
 import { transformSdkStream } from '../../plugin/streaming/sdk-stream-transformer.js'
 import type { ToolNameMap } from '../../plugin/types.js'
-import * as logger from '../../plugin/logger.js'
 
 const STREAM_KEEPALIVE_MS = 15_000
 
@@ -13,7 +19,24 @@ interface AccumulatedToolCall {
   input: string
 }
 
+export class TransientStreamError extends Error {
+  override readonly name = 'TransientStreamError'
+}
+
+async function* inspectSdkEvents(events: AsyncIterable<any>): AsyncGenerator<any> {
+  for await (const event of events) {
+    if (event.error) {
+      throw Object.assign(new Error(event.error.message || 'Kiro stream internal error'), {
+        name: event.error.name || 'InternalServerException'
+      })
+    }
+    yield event
+  }
+}
+
 export class ResponseHandler {
+  constructor(private idle?: IdleWatchdogOptions) {}
+
   async handleSuccess(
     response: Response,
     model: string,
@@ -33,12 +56,51 @@ export class ResponseHandler {
     conversationId: string,
     streaming: boolean,
     toolNameMap?: ToolNameMap,
-    requestStartedAt?: number
+    requestStartedAt?: number,
+    onStreamEnd?: () => void
   ): Promise<Response> {
-    if (streaming) {
-      return this.handleSdkStreaming(sdkResponse, model, conversationId, toolNameMap, requestStartedAt)
+    try {
+      const eventStream = sdkResponse.generateAssistantResponseResponse
+      if (eventStream) {
+        sdkResponse = {
+          ...sdkResponse,
+          generateAssistantResponseResponse: inspectSdkEvents(
+            this.idle
+              ? guardStreamIdle(eventStream, {
+                  ...this.idle,
+                  onSoft: (ms) => logger.warn('Kiro SDK stream idle', { model, conversationId, ms })
+                })
+              : eventStream
+          )
+        }
+      }
+      if (streaming) {
+        return await this.handleSdkStreaming(
+          sdkResponse,
+          model,
+          conversationId,
+          toolNameMap,
+          requestStartedAt,
+          onStreamEnd
+        )
+      }
+      const response = await this.handleSdkNonStreaming(
+        sdkResponse,
+        model,
+        conversationId,
+        toolNameMap
+      )
+      onStreamEnd?.()
+      return response
+    } catch (err) {
+      onStreamEnd?.()
+      const message = err instanceof Error ? err.message : String(err)
+      const reason = err instanceof Error ? `${err.name}: ${message}` : message
+      if (err instanceof StreamIdleError || isTransientStreamError(reason)) {
+        throw new TransientStreamError(message)
+      }
+      throw err
     }
-    return this.handleSdkNonStreaming(sdkResponse, model, conversationId, toolNameMap)
   }
 
   private async handleStreaming(
@@ -48,64 +110,85 @@ export class ResponseHandler {
     toolNameMap?: ToolNameMap
   ): Promise<Response> {
     return this.createStreamingResponse(
-      transformKiroStream(response, model, conversationId, toolNameMap),
+      transformKiroStream(response, model, conversationId, toolNameMap)[Symbol.asyncIterator](),
       model,
       'HTTP'
     )
   }
 
   private createStreamingResponse(
-    stream: AsyncIterable<any>,
+    stream: AsyncIterator<any>,
     model: string,
     source: string,
-    requestStartedAt?: number
+    requestStartedAt?: number,
+    first?: IteratorResult<any>,
+    onStreamEnd?: () => void
   ): Response {
+    let chunks = 0
+    let finished = false
+    let cancelled = false
+    const encoder = new TextEncoder()
     return new Response(
-      new ReadableStream({
-        async start(c) {
-          const encoder = new TextEncoder()
-          const keepalive = setInterval(() => {
-            try {
-              // SSE comments are ignored by OpenAI-compatible consumers while
-              // keeping the OpenCode response stream active during model silence.
-              c.enqueue(encoder.encode(': keepalive\n\n'))
-            } catch {
-              // The consumer has already closed the response stream.
-            }
-          }, STREAM_KEEPALIVE_MS)
-          try {
-            let chunks = 0
-            let finished = false
-            for await (const e of stream) {
-              chunks++
-              if (chunks === 1 && requestStartedAt !== undefined) {
-                logger.log(`Kiro ${source} first converted stream chunk received`, {
-                  model,
-                  latencyMs: Date.now() - requestStartedAt
-                })
+      new ReadableStream(
+        {
+          async pull(c) {
+            const keepalive = setInterval(() => {
+              try {
+                // SSE comments are ignored by OpenAI-compatible consumers while
+                // keeping the OpenCode response stream active during model silence.
+                c.enqueue(encoder.encode(': keepalive\n\n'))
+              } catch {
+                // The consumer has already closed the response stream.
               }
-              finished ||= Boolean(e.choices?.[0]?.finish_reason)
-              c.enqueue(encoder.encode(`data: ${JSON.stringify(e)}\n\n`))
+            }, STREAM_KEEPALIVE_MS)
+            try {
+              const next = first ?? (await stream.next())
+              first = undefined
+              if (cancelled) return
+              if (!next.done) {
+                const e = next.value
+                chunks++
+                if (chunks === 1 && requestStartedAt !== undefined) {
+                  logger.log(`Kiro ${source} first converted stream chunk received`, {
+                    model,
+                    latencyMs: Date.now() - requestStartedAt
+                  })
+                }
+                finished ||= Boolean(e.choices?.[0]?.finish_reason)
+                c.enqueue(encoder.encode(`data: ${JSON.stringify(e)}\n\n`))
+                return
+              }
+              logger.log(`Kiro ${source} stream completed`, {
+                model,
+                chunks,
+                finished,
+                ...(requestStartedAt === undefined
+                  ? {}
+                  : { durationMs: Date.now() - requestStartedAt })
+              })
+              c.enqueue(encoder.encode('data: [DONE]\n\n'))
+              c.close()
+              onStreamEnd?.()
+            } catch (err) {
+              if (cancelled) return
+              logger.error(
+                `Kiro ${source} stream failed`,
+                err instanceof Error ? err : new Error(String(err))
+              )
+              c.error(err)
+              onStreamEnd?.()
+            } finally {
+              clearInterval(keepalive)
             }
-            logger.log(`Kiro ${source} stream completed`, {
-              model,
-              chunks,
-              finished,
-              ...(requestStartedAt === undefined ? {} : { durationMs: Date.now() - requestStartedAt })
-            })
-            c.enqueue(encoder.encode('data: [DONE]\n\n'))
-            c.close()
-          } catch (err) {
-            logger.error(
-              `Kiro ${source} stream failed`,
-              err instanceof Error ? err : new Error(String(err))
-            )
-            c.error(err)
-          } finally {
-            clearInterval(keepalive)
+          },
+          cancel() {
+            cancelled = true
+            void stream.return?.().catch(() => {})
+            onStreamEnd?.()
           }
-        }
-      }),
+        },
+        { highWaterMark: 0 }
+      ),
       { headers: { 'Content-Type': 'text/event-stream' } }
     )
   }
@@ -115,13 +198,24 @@ export class ResponseHandler {
     model: string,
     conversationId: string,
     toolNameMap?: ToolNameMap,
-    requestStartedAt?: number
+    requestStartedAt?: number,
+    onStreamEnd?: () => void
   ): Promise<Response> {
+    const stream = transformSdkStream(
+      sdkResponse,
+      model,
+      conversationId,
+      toolNameMap,
+      requestStartedAt
+    )
+    // Keep the first read inside the retry boundary; never replay after output.
     return this.createStreamingResponse(
-      transformSdkStream(sdkResponse, model, conversationId, toolNameMap, requestStartedAt),
+      stream,
       model,
       'SDK',
-      requestStartedAt
+      requestStartedAt,
+      await stream.next(),
+      onStreamEnd
     )
   }
 

@@ -1,8 +1,10 @@
 import type { AccountRepository } from '../../infrastructure/database/account-repository'
 import type { AccountManager } from '../../plugin/accounts'
 import * as logger from '../../plugin/logger'
+import { kiroDb } from '../../plugin/storage/sqlite'
 import type { KiroAuthDetails, ManagedAccount } from '../../plugin/types'
 import { fetchUsageLimits, updateAccountQuota } from '../../plugin/usage'
+import { writeUsageSnapshot } from '../../plugin/usage-snapshot'
 
 interface UsageTrackerConfig {
   usage_tracking_enabled: boolean
@@ -37,12 +39,33 @@ export class UsageTracker {
     })
   }
 
+  recordResponse(
+    sessionId: string | undefined,
+    accountId: string,
+    credits: number,
+    at: number
+  ): void {
+    if (!this.config.usage_tracking_enabled) return
+    try {
+      kiroDb.usage.recordResponse(sessionId, accountId, credits, at)
+      writeUsageSnapshot(() => this.accountManager.getAccounts())
+    } catch (error) {
+      logger.warn('Could not persist panel response usage', { error: String(error) })
+    }
+  }
+
   // Fetch usage once and persist it, bypassing the cooldown/retry loop. Used by
   // the startup refresh, where the caller handles token refresh and fallback.
   async syncNow(account: ManagedAccount, auth: KiroAuthDetails): Promise<void> {
     const u = await fetchUsageLimits(auth)
     updateAccountQuota(account, u, this.accountManager)
-    await this.repository.batchSave(this.accountManager.getAccounts())
+    this.repository.invalidateCache()
+    try {
+      kiroDb.usage.saveQuota(account.id, u, u.quota)
+      writeUsageSnapshot(() => this.accountManager.getAccounts())
+    } catch (error) {
+      logger.warn('Could not persist panel quota reading', { error: String(error) })
+    }
   }
 
   private async syncWithRetry(

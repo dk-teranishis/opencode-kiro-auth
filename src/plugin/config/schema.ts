@@ -55,6 +55,8 @@ export const RegionSchema = z.enum([
 ])
 export type Region = z.infer<typeof RegionSchema>
 
+export const ServiceRegionSchema = z.enum(['us-east-1', 'eu-central-1'])
+
 export const KiroConfigSchema = z.object({
   $schema: z.string().optional(),
 
@@ -64,7 +66,7 @@ export const KiroConfigSchema = z.object({
 
   account_selection_strategy: AccountSelectionStrategySchema.default('lowest-usage'),
 
-  default_region: RegionSchema.default('us-east-1'),
+  default_region: ServiceRegionSchema.catch('us-east-1').default('us-east-1'),
 
   rate_limit_retry_delay_ms: z.number().min(1000).max(60000).default(5000),
 
@@ -72,7 +74,9 @@ export const KiroConfigSchema = z.object({
 
   max_request_iterations: z.number().min(5).max(1000).default(20),
 
-  request_timeout_ms: z.number().min(30000).max(600000).default(120000),
+  request_timeout_ms: z.number().min(30000).max(600000).default(300000),
+  stream_idle_timeout_ms: z.number().int().min(0).max(600000).default(120000),
+  max_payload_bytes: z.number().int().positive().default(5000000),
 
   token_expiry_buffer_ms: z.number().min(30000).max(300000).default(300000),
 
@@ -83,6 +87,8 @@ export const KiroConfigSchema = z.object({
   auth_server_port_range: z.number().min(1).max(100).default(10),
 
   usage_tracking_enabled: z.boolean().default(true),
+  show_usage_in_model_name: z.boolean().default(true),
+  trace: z.boolean().default(false),
   auto_sync_kiro_cli: z.boolean().default(true),
   enable_log_api_request: z.boolean().default(false),
 
@@ -126,12 +132,16 @@ export const DEFAULT_CONFIG: KiroConfig = {
   rate_limit_retry_delay_ms: 5000,
   rate_limit_max_retries: 3,
   max_request_iterations: 20,
-  request_timeout_ms: 120000,
+  request_timeout_ms: 300000,
+  stream_idle_timeout_ms: 120000,
+  max_payload_bytes: 5000000,
   token_expiry_buffer_ms: 300000,
   usage_sync_max_retries: 3,
   auth_server_port_start: 19847,
   auth_server_port_range: 10,
   usage_tracking_enabled: true,
+  show_usage_in_model_name: true,
+  trace: false,
   auto_sync_kiro_cli: true,
   enable_log_api_request: false,
   transport: 'acp',

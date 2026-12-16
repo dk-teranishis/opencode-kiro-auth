@@ -1,6 +1,6 @@
 import { GenerateAssistantResponseCommand } from '@aws/codewhisperer-streaming-client'
-import { describe, expect, test } from 'bun:test'
-import { clearSdkClientCache, createSdkClient } from '../plugin/sdk-client'
+import { describe, expect, spyOn, test } from 'bun:test'
+import { acquireSdkClient, clearSdkClientCache, createSdkClient } from '../plugin/sdk-client'
 import type { KiroAuthDetails } from '../plugin/types'
 
 function auth(): KiroAuthDetails {
@@ -55,6 +55,31 @@ async function captureRequest(client: ReturnType<typeof createSdkClient>) {
 }
 
 describe('SDK client', () => {
+  test('isolates sessions and defers destroying a replaced client until the last response ends', () => {
+    clearSdkClientCache()
+    const client = createSdkClient(auth(), 'us-east-1', undefined, 'one')
+    const destroy = spyOn(client, 'destroy')
+    const releaseFirst = acquireSdkClient(client)
+    const releaseLast = acquireSdkClient(client)
+    try {
+      expect(createSdkClient(auth(), 'us-east-1', undefined, 'one')).toBe(client)
+      expect(createSdkClient(auth(), 'us-east-1', undefined, 'two')).not.toBe(client)
+      const rotatedAuth = { ...auth(), access: 'new-token' }
+      expect(createSdkClient(rotatedAuth, 'us-east-1', undefined, 'one')).not.toBe(client)
+      releaseFirst()
+      releaseFirst()
+      clearSdkClientCache()
+      expect(destroy).not.toHaveBeenCalled()
+      releaseLast()
+      expect(destroy).toHaveBeenCalledTimes(1)
+    } finally {
+      releaseFirst()
+      releaseLast()
+      destroy.mockRestore()
+      clearSdkClientCache()
+    }
+  })
+
   test('uses Kiro CLI-style standard SDK retries for throttling', async () => {
     clearSdkClientCache()
 
@@ -67,13 +92,14 @@ describe('SDK client', () => {
     clearSdkClientCache()
   })
 
-  test('injects effort before content-length is computed', async () => {
+  test('injects the complete model fields before content-length is computed', async () => {
     clearSdkClientCache()
 
-    const client = createSdkClient(auth(), 'us-east-1', 'max')
+    const fields = { output_config: { effort: 'max' }, max_tokens: 1024 } as const
+    const client = createSdkClient(auth(), 'us-east-1', fields)
     const { body, request } = await captureRequest(client)
 
-    expect(body.additionalModelRequestFields.output_config.effort).toBe('max')
+    expect(body.additionalModelRequestFields).toEqual(fields)
     expect(Number(request.headers['content-length'])).toBe(Buffer.byteLength(request.bodyText))
 
     clearSdkClientCache()
@@ -93,7 +119,7 @@ describe('SDK client', () => {
   test('injects xhigh, the level that was previously unreachable', async () => {
     clearSdkClientCache()
 
-    const client = createSdkClient(auth(), 'us-east-1', 'xhigh')
+    const client = createSdkClient(auth(), 'us-east-1', { output_config: { effort: 'xhigh' } })
     const { body, request } = await captureRequest(client)
 
     expect(body.additionalModelRequestFields.output_config.effort).toBe('xhigh')
@@ -105,9 +131,9 @@ describe('SDK client', () => {
   test('does not reuse a cached client across different effort levels', () => {
     clearSdkClientCache()
 
-    const max = createSdkClient(auth(), 'us-east-1', 'max')
-    const xhigh = createSdkClient(auth(), 'us-east-1', 'xhigh')
-    const maxAgain = createSdkClient(auth(), 'us-east-1', 'max')
+    const max = createSdkClient(auth(), 'us-east-1', { output_config: { effort: 'max' } })
+    const xhigh = createSdkClient(auth(), 'us-east-1', { output_config: { effort: 'xhigh' } })
+    const maxAgain = createSdkClient(auth(), 'us-east-1', { output_config: { effort: 'max' } })
 
     expect(xhigh).not.toBe(max)
     expect(maxAgain).toBe(max)

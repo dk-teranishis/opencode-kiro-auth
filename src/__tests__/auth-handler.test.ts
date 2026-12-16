@@ -1,4 +1,13 @@
-import { describe, expect, mock, test } from 'bun:test'
+import { beforeEach, describe, expect, mock, test } from 'bun:test'
+
+const acquireUsageSyncLock = mock(() => true)
+mock.module('../plugin/storage/sqlite.js', () => ({
+  kiroDb: { acquireUsageSyncLock }
+}))
+beforeEach(() => {
+  acquireUsageSyncLock.mockReset()
+  acquireUsageSyncLock.mockImplementation(() => true)
+})
 
 mock.module('../plugin/sync/kiro-cli.js', () => ({
   syncFromKiroCli: () => Promise.resolve(),
@@ -110,6 +119,39 @@ describe('AuthHandler.refreshUsageFromApi', () => {
     }
   })
 
+  test('rechecks an exhausted account only after its recovery period', async () => {
+    const exhausted = makeAccount({
+      profileArn: makeAuth().profileArn,
+      isHealthy: false,
+      unhealthyReason: 'You have reached the limit.',
+      recoveryTime: Date.now() - 1000,
+      failCount: 10,
+      usedCount: 10_000
+    })
+    const resting = { ...exhausted, id: 'resting', recoveryTime: Date.now() + 60_000 }
+    const revoked = { ...exhausted, id: 'revoked', unhealthyReason: 'InvalidTokenException' }
+    const updateUsage = mock(() => {})
+    const handler = new AuthHandler({ usage_tracking_enabled: true }, fakeRepo)
+    handler.setAccountManager({
+      ...makeManager(exhausted),
+      getAccounts: () => [exhausted, resting, revoked],
+      updateUsage
+    })
+    const original = globalThis.fetch
+    const fetchUsage = mock(async () => new Response(CREDIT_RESPONSE))
+    globalThis.fetch = fetchUsage as any
+    try {
+      await handler.refreshUsageFromApi()
+      expect(fetchUsage).toHaveBeenCalledTimes(1)
+      expect(exhausted.usedCount).toBe(70.45)
+      expect(resting.usedCount).toBe(10_000)
+      expect(revoked.usedCount).toBe(10_000)
+      expect(updateUsage).toHaveBeenCalledTimes(1)
+    } finally {
+      globalThis.fetch = original
+    }
+  })
+
   test('is a one-time guard (skips the second call)', async () => {
     const acc = makeAccount()
     const handler = new AuthHandler(
@@ -131,5 +173,17 @@ describe('AuthHandler.refreshUsageFromApi', () => {
     } finally {
       globalThis.fetch = original
     }
+  })
+
+  test('keeps stored usage when another workspace synced recently', async () => {
+    const acc = makeAccount({ usedCount: 42 })
+    const handler = new AuthHandler({ usage_tracking_enabled: true }, fakeRepo)
+    handler.setAccountManager(makeManager(acc))
+    acquireUsageSyncLock.mockReturnValue(false)
+
+    await handler.refreshUsageFromApi()
+
+    expect(acquireUsageSyncLock).toHaveBeenCalledTimes(1)
+    expect(acc.usedCount).toBe(42)
   })
 })

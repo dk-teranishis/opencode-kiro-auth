@@ -3,10 +3,14 @@ import { AccountManager, createDeterministicAccountId } from '../plugin/accounts
 import type { ManagedAccount } from '../plugin/types.js'
 
 // Mock DB and external dependencies
+const getQuotas = mock(() => new Map())
 mock.module('../plugin/storage/sqlite.js', () => ({
   kiroDb: {
+    usage: { getQuotas },
     getAccounts: () => [],
     upsertAccount: () => Promise.resolve(),
+    updateAccountUsage: () => {},
+    updateAccountTokens: () => {},
     deleteAccount: () => Promise.resolve(),
     batchUpsertAccounts: () => Promise.resolve()
   }
@@ -70,6 +74,28 @@ describe('createDeterministicAccountId', () => {
 // ── AccountManager ────────────────────────────────────────────────────────────
 
 describe('AccountManager.getCurrentOrNext', () => {
+  test('uses included quota before paid overage across all strategies', () => {
+    const now = Date.now()
+    getQuotas.mockReturnValue(
+      new Map([
+        ['paid', { used: 10, limit: 10, updatedAt: now, info: { overageStatus: 'ENABLED' } }],
+        ['included', { used: 4, limit: 10, updatedAt: now, info: { overageStatus: 'ENABLED' } }]
+      ])
+    )
+    try {
+      for (const strategy of ['sticky', 'round-robin', 'lowest-usage'] as const) {
+        const paid = makeAccount({ id: 'paid', usedCount: 0 })
+        const included = makeAccount({ id: 'included', usedCount: 11 })
+        const mgr = new AccountManager([paid, included], strategy)
+        expect(mgr.getCurrentOrNext()?.id).toBe('included')
+        included.rateLimitResetTime = now + 60_000
+        expect(mgr.getCurrentOrNext()?.id).toBe('paid')
+      }
+    } finally {
+      getQuotas.mockReturnValue(new Map())
+    }
+  })
+
   test('returns healthy account', () => {
     const acc = makeAccount()
     const mgr = new AccountManager([acc])

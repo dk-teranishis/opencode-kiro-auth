@@ -121,10 +121,16 @@ describe('fetchUsageLimits', () => {
                 usageLimit: 10000,
                 usageLimitWithPrecision: 10000,
                 displayNamePlural: 'Credits',
-                resourceType: 'CREDIT'
+                resourceType: 'CREDIT',
+                overageRate: 0.04,
+                overageCapWithPrecision: 12.5,
+                currentOveragesWithPrecision: 0.25,
+                nextDateReset: 1785542400
               }
             ],
-            userInfo: { email: 'test@example.com' }
+            userInfo: { email: 'test@example.com' },
+            overageConfiguration: { overageStatus: 'ENABLED' },
+            subscriptionInfo: { subscriptionTitle: 'Kiro Pro', type: 'PRO' }
           }),
           { status: 200 }
         )
@@ -135,6 +141,16 @@ describe('fetchUsageLimits', () => {
       const result = await fetchUsageLimits(makeAuth())
       expect(result.usedCount).toBe(70.45)
       expect(result.limitCount).toBe(10000)
+      expect(result.quota).toEqual({
+        plan: 'Kiro Pro',
+        planType: 'PRO',
+        unit: 'Credits',
+        overageStatus: 'ENABLED',
+        overageRate: 0.04,
+        overageCap: 12.5,
+        currentOverages: 0.25,
+        resetAt: 1785542400000
+      })
     } finally {
       globalThis.fetch = original
     }

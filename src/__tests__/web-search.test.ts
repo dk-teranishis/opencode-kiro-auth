@@ -1,5 +1,43 @@
-import { describe, expect, test } from 'bun:test'
-import { formatWebSearchResults, type WebSearchResult } from '../plugin/web-search.js'
+import { describe, expect, mock, spyOn, test } from 'bun:test'
+import type { TokenRefresher } from '../core/auth/token-refresher.js'
+import type { AccountManager } from '../plugin/accounts.js'
+import {
+  formatWebSearchResults,
+  kiroWebSearch,
+  type WebSearchResult
+} from '../plugin/web-search.js'
+
+test('web search uses refreshed credentials and opts out of retention', async () => {
+  const profileArn = 'arn:aws:codewhisperer:us-east-1:123456789012:profile/test'
+  const account = { profileArn, accessToken: 'stale' }
+  const manager = {
+    getCurrentOrNext: () => account,
+    toAuthDetails: () => ({ access: account.accessToken, region: 'us-east-1', profileArn })
+  } as unknown as AccountManager
+  const refreshIfNeeded = mock(async () => {
+    account.accessToken = 'fresh'
+    return { account, shouldContinue: false }
+  })
+  const refresher = { refreshIfNeeded } as unknown as TokenRefresher
+  const fetchMock = spyOn(globalThis, 'fetch').mockImplementation(
+    Object.assign(
+      async (_url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        const headers = new Headers(init?.headers)
+        expect(headers.get('authorization')).toBe('Bearer fresh')
+        expect(headers.get('x-amzn-codewhisperer-optout')).toBe('true')
+        return Response.json({ result: { content: [{ type: 'text', text: '{"results":[]}' }] } })
+      },
+      { preconnect: fetch.preconnect }
+    )
+  )
+  try {
+    expect(await kiroWebSearch(manager, 'example', refresher, () => {})).toEqual([])
+    expect(refreshIfNeeded).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  } finally {
+    fetchMock.mockRestore()
+  }
+})
 
 describe('formatWebSearchResults', () => {
   test('returns a friendly message when there are no results', () => {

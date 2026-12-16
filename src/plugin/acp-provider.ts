@@ -7,6 +7,7 @@ import {
 import { ACP_PROVIDER_PACKAGE, KIRO_PROVIDER_ID } from './acp-compatibility-gate.js'
 import type { KiroConfig } from './config/schema.js'
 import { budgetToEffort, getEffectiveEffort } from './effort.js'
+import * as logger from './logger.js'
 import { resolveKiroModel } from './models.js'
 
 const CLIENT_INFO = { name: 'opencode-kiro-auth', version: '2.0.0' } as const
@@ -61,7 +62,12 @@ function isAcpPackage(packageName: string): boolean {
 }
 
 function isAcpProvider(value: unknown): value is KiroACPProvider {
-  return typeof value === 'object' && value !== null && typeof (value as KiroACPProvider).languageModel === 'function'
+  // createKiroAcp returns a callable provider (AI SDK style), so typeof is 'function', not 'object'.
+  return (
+    (typeof value === 'object' || typeof value === 'function') &&
+    value !== null &&
+    typeof (value as KiroACPProvider).languageModel === 'function'
+  )
 }
 
 function denyAcpToolPermission(): PermissionDecision {
@@ -86,7 +92,8 @@ const MILLION_TOKEN_MODELS = new Set([
   'claude-opus-4-7',
   'claude-opus-4-8',
   'claude-opus-5',
-  'claude-fable-5-1'
+  'claude-fable-5-1',
+  'claude-fable-5-2'
 ])
 
 function contextWindowForModel(modelID: string, kiroModel: string): number {
@@ -101,16 +108,14 @@ function resolveEffort(
   config: AcpHookOptions['config']
 ): string | undefined {
   if (typeof options.effort === 'string') return options.effort
-  if (!isReasoningModel(modelID, kiroModel)) return undefined
+  // A selected variant (thinkingConfig) is explicit intent, so base models honour it too.
+  if (!isReasoningModel(modelID, kiroModel) && !options.thinkingConfig) return undefined
 
   const budget = thinkingBudget(options)
-  return getEffectiveEffort(
-    kiroModel,
-    true,
-    budget,
-    config.effort,
-    config.auto_effort_mapping
-  ) ?? budgetToEffort(budget, kiroModel)
+  return (
+    getEffectiveEffort(kiroModel, true, budget, config.effort, config.auto_effort_mapping) ??
+    budgetToEffort(budget, kiroModel)
+  )
 }
 
 export function createAcpProviderSettings(options: AcpHookOptions): KiroACPProviderSettings {
@@ -155,12 +160,28 @@ export async function registerAcpProviderHooks(
     languageRegistration = await context.aisdk.hook(
       'language',
       (event) => {
-        if (!isAcpProvider(event.sdk)) return
+        if (!isAcpProvider(event.sdk)) {
+          logger.log('Kiro ACP language hook skipped: sdk is not the ACP provider', {
+            modelID: String(event.model?.modelID),
+            sdkType: typeof event.sdk
+          })
+          return
+        }
         const acpProvider = event.sdk
         const modelID = String(event.model.modelID)
-        const baseModelID = modelID.endsWith('-thinking') ? modelID.slice(0, -'-thinking'.length) : modelID
+        const baseModelID = modelID.endsWith('-thinking')
+          ? modelID.slice(0, -'-thinking'.length)
+          : modelID
         const kiroModel = resolveKiroModel(modelID)
         const effort = resolveEffort(modelID, kiroModel, event.options, options.config)
+        // The provider ignores rejected efforts silently, so this is the only trace of what was sent.
+        logger.log('Kiro ACP effort', {
+          modelID,
+          kiroModel,
+          effort: effort ?? null,
+          thinkingBudget: thinkingBudget(event.options),
+          explicitEffort: typeof event.options.effort === 'string'
+        })
         event.language = acpProvider.languageModel(kiroModel, {
           contextWindow: contextWindowForModel(baseModelID, kiroModel),
           ...(effort === undefined ? {} : { effort })

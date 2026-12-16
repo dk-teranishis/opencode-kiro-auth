@@ -1,3 +1,4 @@
+import { buildUrl, KIRO_CONSTANTS } from '../constants'
 import { decodeRefreshToken, encodeRefreshToken } from '../kiro/auth'
 import { KiroTokenRefreshError } from './errors'
 import type { KiroAuthDetails, RefreshParts } from './types'
@@ -7,8 +8,8 @@ export async function refreshAccessToken(auth: KiroAuthDetails): Promise<KiroAut
   const isIdc = auth.authMethod === 'idc'
   const oidcRegion = auth.oidcRegion || auth.region
   const url = isIdc
-    ? `https://oidc.${oidcRegion}.amazonaws.com/token`
-    : `https://prod.${auth.region}.auth.desktop.kiro.dev/refreshToken`
+    ? buildUrl(KIRO_CONSTANTS.REFRESH_IDC_URL, oidcRegion)
+    : KIRO_CONSTANTS.REFRESH_URL
 
   if (isIdc && (!p.clientId || !p.clientSecret)) {
     throw new KiroTokenRefreshError('Missing creds', 'MISSING_CREDENTIALS')
@@ -51,9 +52,12 @@ export async function refreshAccessToken(auth: KiroAuthDetails): Promise<KiroAut
       } catch {
         data = { message: txt }
       }
+      const code = data?.__type || data?.error
       throw new KiroTokenRefreshError(
-        `Refresh failed: ${data.message || data.error_description || txt}`,
-        data.__type || data.error || `HTTP_${res.status}`
+        `Refresh failed: ${data?.message || data?.error_description || txt}`,
+        res.status === 408 || res.status === 429 || res.status >= 500 || typeof code !== 'string'
+          ? `HTTP_${res.status}`
+          : code
       )
     }
 

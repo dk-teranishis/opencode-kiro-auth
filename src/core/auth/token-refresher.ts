@@ -1,7 +1,8 @@
 import type { AccountRepository } from '../../infrastructure/database/account-repository'
-import { accessTokenExpired } from '../../kiro/auth'
+import { accessTokenExpired, decodeRefreshToken } from '../../kiro/auth'
 import type { AccountManager } from '../../plugin/accounts'
 import { KiroTokenRefreshError } from '../../plugin/errors'
+import { isPermanentError } from '../../plugin/health'
 import * as logger from '../../plugin/logger'
 import { refreshAccessToken } from '../../plugin/token'
 import type { KiroAuthDetails, ManagedAccount } from '../../plugin/types'
@@ -14,7 +15,29 @@ interface TokenRefresherConfig {
   account_selection_strategy: 'sticky' | 'round-robin' | 'lowest-usage'
 }
 
+type RefreshExchange = { auth: KiroAuthDetails } | { error: unknown }
+export type ForceRefreshOutcome = 'refreshed' | 'unchanged' | 'transient' | 'rejected'
+
+function isRetryable(error: unknown): boolean {
+  const code = error instanceof KiroTokenRefreshError ? error.code : undefined
+  return !!code && /^(NETWORK_ERROR|HTTP_(408|429|5\d\d))$/.test(code)
+}
+
+function rejectedCredentialReason(error: unknown): string | undefined {
+  if (!(error instanceof KiroTokenRefreshError) || isRetryable(error)) return
+  if (isPermanentError(error.code)) return error.code
+  if (isPermanentError(error.message)) return error.message
+  // IDC calls a dead refresh token "invalid_request", including when only text is returned.
+  if (
+    (typeof error.code === 'string' && /(^|#)invalid_request$/i.test(error.code)) ||
+    /^Refresh failed:\s*invalid request[.!]?$/i.test(error.message)
+  )
+    return 'InvalidTokenException: invalid_request'
+}
+
 export class TokenRefresher {
+  private static inFlightByAccount = new Map<string, Promise<RefreshExchange>>()
+
   constructor(
     private config: TokenRefresherConfig,
     private accountManager: AccountManager,
@@ -31,96 +54,114 @@ export class TokenRefresher {
       return { account, shouldContinue: false }
     }
 
-    try {
-      const newAuth = await refreshAccessToken(auth)
-      this.accountManager.updateFromAuth(account, newAuth)
-      // Persist only the updated account instead of all accounts — avoids
-      // invalidating the whole AccountCache on every token refresh.
-      await this.repository.save(account)
+    const exchange = await this.refresh(account, auth)
+    if ('auth' in exchange) {
+      this.applyRefresh(account, exchange.auth)
       return { account, shouldContinue: false }
-    } catch (e: any) {
-      return await this.handleRefreshError(e, account, showToast)
     }
-  }
-
-  async forceRefresh(account: ManagedAccount, auth: KiroAuthDetails): Promise<void> {
-    if (this.config.auto_sync_kiro_cli) {
-      await this.syncFromKiroCli()
-    }
-
-    this.repository.invalidateCache()
-    const accounts = await this.repository.findAll()
-    const synced = accounts.find((a: ManagedAccount) => a.id === account.id)
-
-    if (synced && synced.accessToken !== account.accessToken) {
-      this.accountManager.updateFromAuth(account, this.accountManager.toAuthDetails(synced))
-      await this.repository.batchSave(this.accountManager.getAccounts())
-      logger.debug('Force refresh: recovered newer token from CLI sync')
-      return
-    }
-
-    try {
-      const newAuth = await refreshAccessToken(auth)
-      this.accountManager.updateFromAuth(account, newAuth)
-      await this.repository.batchSave(this.accountManager.getAccounts())
-      logger.debug('Force refresh: token refreshed via OIDC')
-    } catch (e: any) {
-      logger.warn('Force refresh failed, will retry with current token', {
-        message: e instanceof Error ? e.message : String(e)
-      })
-    }
-  }
-
-  private async handleRefreshError(
-    error: any,
-    account: ManagedAccount,
-    showToast: ToastFunction
-  ): Promise<{ account: ManagedAccount; shouldContinue: boolean }> {
-    logger.error('Token refresh failed', {
-      email: account.email,
-      code: error instanceof KiroTokenRefreshError ? error.code : undefined,
-      message: error instanceof Error ? error.message : String(error)
-    })
-    if (this.config.auto_sync_kiro_cli) {
-      await this.syncFromKiroCli()
-    }
-
-    this.repository.invalidateCache()
-    const accounts = await this.repository.findAll()
-    const stillAcc = accounts.find((a: ManagedAccount) => a.id === account.id)
-
-    if (
-      stillAcc &&
-      !accessTokenExpired(
-        this.accountManager.toAuthDetails(stillAcc),
-        this.config.token_expiry_buffer_ms
+    if (isRetryable(exchange.error)) {
+      showToast(
+        'Kiro sign-in could not be refreshed — the service is temporarily unavailable. Retrying.',
+        'warning'
       )
-    ) {
-      showToast('Credentials recovered from Kiro CLI sync.', 'info')
-      return { account: stillAcc, shouldContinue: true }
-    }
-
-    if (
-      error instanceof KiroTokenRefreshError &&
-      (error.code === 'ExpiredTokenException' ||
-        error.code === 'InvalidTokenException' ||
-        error.code === 'ExpiredClientException' ||
-        error.code === 'HTTP_401' ||
-        error.code === 'HTTP_403' ||
-        error.message.includes('Invalid refresh token provided') ||
-        error.message.includes('Invalid grant provided') ||
-        error.message.includes('Client is expired'))
-    ) {
-      this.accountManager.markUnhealthy(account, error.code || error.message)
-      await this.repository.batchSave(this.accountManager.getAccounts())
       return { account, shouldContinue: true }
     }
+    if (this.disableRejectedAccount(account, exchange.error)) {
+      return { account, shouldContinue: true }
+    }
+    throw exchange.error
+  }
 
-    logger.error('Token refresh unrecoverable', {
-      email: account.email,
-      code: error instanceof KiroTokenRefreshError ? error.code : undefined,
-      message: error instanceof Error ? error.message : String(error)
+  async forceRefresh(account: ManagedAccount, auth: KiroAuthDetails): Promise<ForceRefreshOutcome> {
+    const exchange = await this.refresh(account, auth)
+    if ('auth' in exchange) {
+      this.applyRefresh(account, exchange.auth)
+      return exchange.auth.access === auth.access ? 'unchanged' : 'refreshed'
+    }
+    if (isRetryable(exchange.error)) return 'transient'
+    return this.disableRejectedAccount(account, exchange.error) ? 'rejected' : 'unchanged'
+  }
+
+  private refresh(account: ManagedAccount, auth: KiroAuthDetails): Promise<RefreshExchange> {
+    const existing = TokenRefresher.inFlightByAccount.get(account.id)
+    if (existing) return existing
+
+    const inFlight = this.exchange(account, auth).finally(() => {
+      TokenRefresher.inFlightByAccount.delete(account.id)
     })
-    throw error
+    TokenRefresher.inFlightByAccount.set(account.id, inFlight)
+    return inFlight
+  }
+
+  private applyRefresh(account: ManagedAccount, auth: KiroAuthDetails): void {
+    if (
+      account.accessToken !== auth.access ||
+      account.expiresAt !== auth.expires ||
+      account.refreshToken !== decodeRefreshToken(auth.refresh).refreshToken
+    ) {
+      this.accountManager.updateFromAuth(account, auth)
+    }
+    this.repository.invalidateCache()
+  }
+
+  private disableRejectedAccount(account: ManagedAccount, error: unknown): boolean {
+    const reason = rejectedCredentialReason(error)
+    if (!reason) return false
+    if (account.isHealthy || account.unhealthyReason !== reason) {
+      this.accountManager.markUnhealthy(account, reason)
+      this.repository.invalidateCache()
+    }
+    return true
+  }
+
+  private async exchange(account: ManagedAccount, auth: KiroAuthDetails): Promise<RefreshExchange> {
+    if (
+      account.accessToken !== auth.access &&
+      !accessTokenExpired(this.accountManager.toAuthDetails(account))
+    ) {
+      return { auth: this.accountManager.toAuthDetails(account) }
+    }
+
+    let error: unknown
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        return { auth: await refreshAccessToken(auth) }
+      } catch (e) {
+        error = e
+        if (!isRetryable(e) || attempt === 2) break
+        await new Promise((resolve) => setTimeout(resolve, 100 * 2 ** attempt))
+      }
+    }
+
+    try {
+      if (this.config.auto_sync_kiro_cli) await this.syncFromKiroCli()
+      this.repository.invalidateCache()
+      const synced = (await this.repository.findAll()).find(
+        (a: ManagedAccount) => a.id === account.id
+      )
+      if (synced?.isHealthy) {
+        const recovered = this.accountManager.toAuthDetails(synced)
+        if (
+          recovered.access !== auth.access &&
+          !accessTokenExpired(recovered, this.config.token_expiry_buffer_ms)
+        ) {
+          logger.debug('Recovered newer Kiro credentials from disk')
+          return { auth: recovered }
+        }
+        if (recovered.refresh !== auth.refresh || recovered.oidcRegion !== auth.oidcRegion) {
+          // The old token/host failed; don't condemn a replacement not yet tried.
+          return { auth: await refreshAccessToken(recovered) }
+        }
+      }
+    } catch (e) {
+      logger.warn('Kiro credential recovery failed; leaving account healthy', e)
+      return {
+        error:
+          e instanceof KiroTokenRefreshError
+            ? e
+            : new KiroTokenRefreshError('Could not check saved credentials', 'NETWORK_ERROR')
+      }
+    }
+    return { error }
   }
 }

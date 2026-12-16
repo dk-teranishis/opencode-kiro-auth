@@ -121,6 +121,43 @@ describe('ACP provider path', () => {
     expect(shutdowns).toBe(1)
   })
 
+  test('accepts a callable provider, as createKiroAcp returns', async () => {
+    const harness = createHookHarness()
+    const language = { id: 'acp-language-model' }
+    const calls: Array<{ model: string; overrides: unknown }> = []
+    const provider = Object.assign(() => language, {
+      languageModel(model: string, overrides: unknown) {
+        calls.push({ model, overrides })
+        return language
+      },
+      async shutdown() {}
+    }) as unknown as KiroACPProvider
+
+    const dispose = await registerAcpProviderHooks(harness.context, options(), () => provider)
+    const sdkEvent: { package: string; options: Record<string, unknown>; sdk?: unknown } = {
+      package: ACP_PROVIDER_PACKAGE,
+      options: {}
+    }
+    await harness.callbacks.sdk(sdkEvent)
+    const languageEvent: {
+      model: { modelID: string }
+      options: Record<string, unknown>
+      sdk: unknown
+      language?: unknown
+    } = {
+      model: { modelID: 'claude-opus-4-8-thinking' },
+      options: { thinkingConfig: { thinkingBudget: 98304 } },
+      sdk: sdkEvent.sdk
+    }
+    await harness.callbacks.language(languageEvent)
+
+    expect(calls).toEqual([
+      { model: 'claude-opus-4.8', overrides: { contextWindow: 1000000, effort: 'xhigh' } }
+    ])
+    expect(languageEvent.language).toBe(language)
+    await dispose()
+  })
+
   test('does not create an ACP provider for another package', async () => {
     const harness = createHookHarness()
     let created = 0
@@ -130,7 +167,11 @@ describe('ACP provider path', () => {
     })
 
     const existing = { provider: 'other' }
-    await harness.callbacks.sdk({ package: '@opencode/ai/providers/openai-compatible', options: {}, sdk: existing })
+    await harness.callbacks.sdk({
+      package: '@opencode/ai/providers/openai-compatible',
+      options: {},
+      sdk: existing
+    })
     expect(created).toBe(0)
     await dispose()
   })

@@ -1,6 +1,15 @@
 import { describe, expect, test } from 'bun:test'
 import { DEFAULT_CONFIG, KiroConfigSchema } from '../plugin/config/schema.js'
 
+test('substitutes an unsupported service region without discarding other settings', () => {
+  expect(
+    KiroConfigSchema.parse({ default_region: 'us-west-2', idc_region: 'us-west-2' })
+  ).toMatchObject({ default_region: 'us-east-1', idc_region: 'us-west-2' })
+  expect(KiroConfigSchema.parse({ default_region: 'eu-central-1' }).default_region).toBe(
+    'eu-central-1'
+  )
+})
+
 describe('KiroConfig ACP transport', () => {
   test('uses ACP as the default transport and retains SDK as an explicit option', () => {
     expect(DEFAULT_CONFIG.transport).toBe('acp')

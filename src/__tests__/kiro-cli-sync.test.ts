@@ -1,4 +1,7 @@
 import { describe, expect, test } from 'bun:test'
+import Database from 'libsql'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { mergeAccounts } from '../plugin/storage/locked-operations.js'
 import { getStaleKiroCliAccountIds } from '../plugin/sync/stale-accounts.js'
 import type { ManagedAccount } from '../plugin/types.js'
@@ -23,6 +26,71 @@ function account(overrides: Partial<ManagedAccount> = {}): ManagedAccount {
 }
 
 describe('Kiro CLI account sync', () => {
+  test('keeps registration and profile regions separate and skips redundant quota reads', () => {
+    const scratch = resolve('.agent/tmp')
+    mkdirSync(scratch, { recursive: true })
+    const root = mkdtempSync(join(scratch, 'kiro-cli-region-'))
+    const path = join(root, 'cli.db')
+    try {
+      const cli = new Database(path)
+      try {
+        cli.exec('CREATE TABLE auth_kv (key TEXT, value TEXT)')
+        const insert = cli.prepare('INSERT INTO auth_kv VALUES (?, ?)')
+        insert.run(
+          'device-registration',
+          JSON.stringify({
+            region: 'us-west-2',
+            clientId: 'client',
+            clientSecret: 'secret'
+          })
+        )
+        insert.run(
+          'kirocli:odic:token',
+          JSON.stringify({
+            region: 'us-east-1',
+            access_token: 'access',
+            refresh_token: 'refresh',
+            profileArn: 'arn:aws:codewhisperer:eu-central-1:123:profile/test',
+            expiresAt: Date.now() + 3600000
+          })
+        )
+      } finally {
+        cli.close()
+      }
+
+      const result = Bun.spawnSync(
+        [
+          process.execPath,
+          '-e',
+          `
+        import { kiroDb } from './src/plugin/storage/sqlite.ts'
+        import { syncFromKiroCli } from './src/plugin/sync/kiro-cli.ts'
+        const hosts = []
+        globalThis.fetch = async (url) => {
+          hosts.push(new URL(url).hostname)
+          return Response.json({ userInfo: { email: 'test@example.com' } })
+        }
+        await syncFromKiroCli()
+        await syncFromKiroCli()
+        const [{ region, oidc_region }] = kiroDb.getAccounts()
+        console.log(JSON.stringify({ region, oidc_region, hosts }))
+        kiroDb.close()
+      `
+        ],
+        { env: { ...process.env, XDG_CONFIG_HOME: root, APPDATA: root, KIROCLI_DB_PATH: path } }
+      )
+      expect(result.stderr.toString()).toBe('')
+      expect(result.exitCode).toBe(0)
+      expect(JSON.parse(result.stdout.toString())).toEqual({
+        region: 'eu-central-1',
+        oidc_region: 'us-west-2',
+        hosts: ['q.eu-central-1.amazonaws.com']
+      })
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   test('healthy CLI credentials recover an account with a previous permanent refresh error', () => {
     const existing = account({
       isHealthy: false,

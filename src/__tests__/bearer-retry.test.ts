@@ -7,6 +7,7 @@ let apiResponseLogCalls = 0
 let sdkErrorMessage = 'The bearer token included in the request is invalid'
 let sdkErrorName = 'ForbiddenException'
 let sdkHttpStatus = 403
+let sdkReply: ((attempt: number, command: any) => Promise<any>) | undefined
 
 mock.module('../plugin/logger.js', () => ({
   debug: () => {},
@@ -22,8 +23,9 @@ mock.module('../plugin/logger.js', () => ({
 }))
 
 const sendSpy = spyOn(CodeWhispererStreamingClient.prototype, 'send').mockImplementation(
-  async () => {
+  async (command: any) => {
     sendCalls++
+    if (sdkReply) return sdkReply(sendCalls, command)
     const error: any = new Error(sdkErrorMessage)
     error.name = sdkErrorName
     error.$metadata = { httpStatusCode: sdkHttpStatus }
@@ -32,15 +34,19 @@ const sendSpy = spyOn(CodeWhispererStreamingClient.prototype, 'send').mockImplem
 )
 
 const { RequestHandler } = await import('../core/request/request-handler.js')
+const { modelCatalog } = await import('../plugin/model-catalog.js')
+const catalogSpy = spyOn(modelCatalog, 'refresh').mockResolvedValue(undefined)
 
 afterAll(() => {
   clearSdkClientCache()
   sendSpy.mockRestore()
+  catalogSpy.mockRestore()
 })
 
 function createHarness() {
   clearSdkClientCache()
   sendCalls = 0
+  sdkReply = undefined
   apiResponseLogCalls = 0
 
   const account: any = {
@@ -90,16 +96,22 @@ function createHarness() {
 
   const handler: any = new RequestHandler(accountManager, config, repository)
   let forceRefreshCalls = 0
+  let selectionCalls = 0
 
   handler.accountSelector = {
-    selectHealthyAccount: async () => account
+    selectHealthyAccount: async () => {
+      selectionCalls++
+      return account
+    }
   }
   handler.tokenRefresher = {
     refreshIfNeeded: async (selected: any) => ({ account: selected, shouldContinue: false }),
     forceRefresh: async () => {
       forceRefreshCalls++
+      return 'refreshed'
     }
   }
+  const prepareSdkRequest = handler.prepareSdkRequest.bind(handler)
   handler.prepareSdkRequest = () => ({
     region: 'us-east-1',
     effort: undefined,
@@ -110,7 +122,14 @@ function createHarness() {
     effectiveModel: 'claude-sonnet-4-5'
   })
 
-  return { handler, getForceRefreshCalls: () => forceRefreshCalls }
+  return {
+    handler,
+    config,
+    account,
+    prepareSdkRequest,
+    getForceRefreshCalls: () => forceRefreshCalls,
+    getSelectionCalls: () => selectionCalls
+  }
 }
 
 function request(handler: any) {
@@ -128,7 +147,11 @@ describe('RequestHandler SDK error recovery', () => {
     sdkHttpStatus = 403
     const { handler, getForceRefreshCalls } = createHarness()
 
-    await expect(request(handler)).rejects.toThrow('Kiro Error: 403')
+    const response = await request(handler)
+    expect(response.status).toBe(403)
+    expect(await response.json()).toEqual({
+      error: { message: `Kiro: ${sdkErrorMessage}`, type: 'kiro_error' }
+    })
 
     expect(sendCalls).toBe(2)
     expect(getForceRefreshCalls()).toBe(1)
@@ -153,5 +176,123 @@ describe('RequestHandler SDK error recovery', () => {
     })
     expect(sendCalls).toBe(1)
     expect(getForceRefreshCalls()).toBe(0)
+  })
+
+  test('starts sign-in when the only refresh token is rejected', async () => {
+    sdkErrorMessage = 'The bearer token included in the request is invalid'
+    sdkErrorName = 'ForbiddenException'
+    sdkHttpStatus = 403
+    const { handler, account } = createHarness()
+    const signIn = mock(async () => false)
+    handler.reauthenticate = signIn
+    handler.tokenRefresher.forceRefresh = async () => {
+      account.isHealthy = false
+      account.unhealthyReason = 'InvalidTokenException: invalid_request'
+      return 'rejected'
+    }
+
+    const response = await request(handler)
+    expect(response.status).toBe(401)
+    expect((await response.json()).error.message).toContain('Sign in to Kiro again')
+    expect(signIn).toHaveBeenCalledTimes(1)
+    expect(sendCalls).toBe(1)
+  })
+
+  test('retries a pre-output error and HTTP 503 on the same account and conversation', async () => {
+    const { handler, account, getSelectionCalls } = createHarness()
+    handler.sleep = async () => {}
+    const existingPrepare = handler.prepareSdkRequest
+    handler.prepareSdkRequest = () => ({
+      ...existingPrepare(),
+      streaming: true,
+      conversationState: { conversationId: `conversation-${getSelectionCalls()}` }
+    })
+    const ids: string[] = []
+    sdkReply = async (attempt, command) => {
+      ids.push(command.input.conversationState.conversationId)
+      if (attempt === 2) {
+        throw Object.assign(new Error('Service unavailable'), {
+          $metadata: { httpStatusCode: 503 }
+        })
+      }
+      return {
+        generateAssistantResponseResponse: (async function* () {
+          if (attempt === 1) yield { error: { message: 'MODEL_TEMPORARILY_UNAVAILABLE' } }
+          else yield { assistantResponseEvent: { content: 'The stream recovered.' } }
+        })()
+      }
+    }
+    const response = await request(handler)
+    expect(response.status).toBe(200)
+    expect(await response.text()).toContain('[DONE]')
+    expect(ids).toEqual(['conversation-1', 'conversation-1', 'conversation-1'])
+    expect(getSelectionCalls()).toBe(1)
+    expect(account.failCount).toBe(0)
+  })
+
+  test('books streamed credits once for the account that served the host session', async () => {
+    const { handler, config, account } = createHarness()
+    config.usage_tracking_enabled = true
+    const prepare = handler.prepareSdkRequest
+    handler.prepareSdkRequest = () => ({ ...prepare(), streaming: true })
+    const recordResponse = mock(() => {})
+    handler.usageTracker = { syncUsage: () => {}, recordResponse }
+    sdkReply = async () => ({
+      generateAssistantResponseResponse: (async function* () {
+        yield { assistantResponseEvent: { content: 'Response' } }
+        yield { meteringEvent: { usage: 0.25 } }
+        yield { meteringEvent: { usage: 1.5 } }
+      })()
+    })
+    const response = await handler.handle(
+      'https://q.us-east-1.amazonaws.com/models/claude-sonnet-4-5',
+      { body: '{}' },
+      () => {},
+      'session-meter-test'
+    )
+    expect(recordResponse).not.toHaveBeenCalled()
+    expect(await response.text()).toContain('[DONE]')
+    expect(recordResponse).toHaveBeenCalledTimes(1)
+    expect(recordResponse).toHaveBeenCalledWith(
+      'session-meter-test',
+      account.id,
+      1.75,
+      expect.any(Number)
+    )
+  })
+
+  test('hands the first payload overflow to host compaction, then sends a trimmed request', async () => {
+    const { handler, config, prepareSdkRequest } = createHarness()
+    config.max_payload_bytes = 600
+    handler.prepareSdkRequest = prepareSdkRequest
+    sdkReply = async (_attempt, command) => {
+      expect(command.input.conversationState.history).toBeUndefined()
+      return { generateAssistantResponseResponse: (async function* () {})() }
+    }
+    const body = JSON.stringify({
+      messages: [
+        { role: 'user', content: 'é'.repeat(400) },
+        { role: 'assistant', content: 'older response' },
+        { role: 'user', content: 'current request' }
+      ]
+    })
+    const send = () =>
+      handler.handle(
+        'https://q.us-east-1.amazonaws.com/chat/completions',
+        { body },
+        () => {},
+        'payload-test'
+      )
+    const first = await send()
+    expect(first.status).toBe(400)
+    expect((await first.json()).error).toMatchObject({
+      code: 'context_length_exceeded',
+      message: expect.stringContaining('prompt is too long')
+    })
+    expect(sendCalls).toBe(0)
+    const second = await send()
+    expect(second.status).toBe(200)
+    await second.text()
+    expect(sendCalls).toBe(1)
   })
 })

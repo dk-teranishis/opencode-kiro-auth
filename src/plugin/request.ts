@@ -1,14 +1,13 @@
 import * as crypto from 'crypto'
 import * as os from 'os'
-import { KIRO_CONSTANTS, buildUrl, extractRegionFromArn } from '../constants.js'
+import { buildUrl, extractRegionFromArn, KIRO_CONSTANTS } from '../constants.js'
 import {
   buildHistory,
   extractToolNamesFromHistory,
   historyHasToolCalling,
-  injectSystemPrompt
+  type WireMessage
 } from '../infrastructure/transformers/history-builder.js'
 import {
-  findOriginalToolCall,
   getContentText,
   mergeAdjacentMessages
 } from '../infrastructure/transformers/message-transformer.js'
@@ -17,32 +16,58 @@ import {
   createToolNameRegistry,
   deduplicateToolResults
 } from '../infrastructure/transformers/tool-transformer.js'
-import { getEffectiveEffort, getEffortSchemaPath, usesReasoningEffortSchema } from './effort.js'
-import {
-  convertImagesToKiroFormat,
-  extractAllImages,
-  extractTextFromParts
-} from './image-handler.js'
+import { attachParts } from './document-handler.js'
+import { EFFORT_LEVELS, getEffectiveEffort, THINKING_BUDGETS } from './effort.js'
+import { kiroHeaders } from './http-headers.js'
+import { extractTextFromParts, type KiroImage } from './image-handler.js'
+import { modelCatalog } from './model-catalog.js'
+import { buildModelRequestFields, type ModelRequestFields } from './model-request-fields.js'
 import { resolveKiroModel } from './models.js'
+import { getRequestFieldsProfile } from './request-fields-profile.js'
+import { finalizeHistory, wireJson, type PayloadOverflow } from './request-integrity.js'
 import type {
   CodeWhispererRequest,
   Effort,
   KiroAuthDetails,
   PreparedRequest,
-  SdkPreparedRequest,
-  ToolNameMap
+  SdkPreparedRequest
 } from './types'
 
-interface TransformResult {
-  request: CodeWhispererRequest
-  resolved: string
-  convId: string
-  toolNameMap: ToolNameMap
-}
-
-interface EffortConfig {
+interface RequestConfig {
   effort?: Effort
   autoEffortMapping?: boolean
+  maxPayloadBytes?: number
+  sessionId?: string
+  catalogAccountId?: string
+}
+
+export type PreparedSdkRequest = SdkPreparedRequest & {
+  conversationKey: string
+  overflow?: PayloadOverflow
+  additionalModelRequestFields?: ModelRequestFields
+}
+
+const recentImages = new Map<string, { count: number; images: KiroImage[] }>()
+
+function restoreRecentImages(
+  sessionId: string,
+  count: number,
+  history: WireMessage[],
+  current: NonNullable<WireMessage['userInputMessage']>
+): void {
+  const images =
+    current.images ??
+    history.findLast((turn) => turn.userInputMessage?.images?.length)?.userInputMessage?.images
+  if (images?.length) {
+    recentImages.delete(sessionId)
+    if (recentImages.size >= 20) recentImages.delete(recentImages.keys().next().value!)
+    recentImages.set(sessionId, { count, images })
+    return
+  }
+  const previous = recentImages.get(sessionId)
+  if (!previous) return
+  if (count >= previous.count && count - previous.count <= 6) current.images = previous.images
+  else recentImages.delete(sessionId)
 }
 
 type ToastFunction = (message: string, variant: 'info' | 'warning' | 'success' | 'error') => void
@@ -53,31 +78,31 @@ function buildCodeWhispererRequest(
   auth: KiroAuthDetails,
   think = false,
   budget = 20000,
-  showToast?: ToastFunction
-): TransformResult {
+  resolved = resolveKiroModel(model),
+  nativeReasoning = getRequestFieldsProfile(resolved).channel === 'reasoning'
+) {
   const req = typeof body === 'string' ? JSON.parse(body) : body
   const { messages, tools, system } = req
   const convId = crypto.randomUUID()
-  if (!messages || messages.length === 0) throw new Error('No messages')
-  const resolved = resolveKiroModel(model)
+  if (!Array.isArray(messages) || messages.length === 0) throw new Error('No messages')
   const systemMsgs = messages.filter((m: any) => m.role === 'system')
   const otherMsgs = messages.filter((m: any) => m.role !== 'system')
-  let sys = system || ''
+  let sys = typeof system === 'string' ? system : getContentText({ content: system })
   if (systemMsgs.length > 0) {
     const extractedSystem = systemMsgs.map((m: any) => getContentText(m)).join('\n\n')
     sys = sys ? `${sys}\n\n${extractedSystem}` : extractedSystem
   }
-  if (think && !usesReasoningEffortSchema(resolved)) {
+  if (think && !nativeReasoning) {
     const pfx = `<thinking_mode>enabled</thinking_mode><max_thinking_length>${budget}</max_thinking_length>`
     sys = sys.includes('<thinking_mode>') ? sys : sys ? `${pfx}\n${sys}` : pfx
   }
-  const msgs = mergeAdjacentMessages([...otherMsgs])
+  const msgs = mergeAdjacentMessages(otherMsgs)
   const lastMsg = msgs[msgs.length - 1]
   if (lastMsg && lastMsg.role === 'assistant' && getContentText(lastMsg) === '{') msgs.pop()
   const normalizedTools = Array.isArray(tools) ? tools : []
   const toolNameRegistry = createToolNameRegistry(normalizedTools)
   const cwTools = convertToolsToCodeWhisperer(normalizedTools, toolNameRegistry)
-  let history = buildHistory(msgs, resolved, !usesReasoningEffortSchema(resolved))
+  const history = buildHistory(msgs, resolved, !nativeReasoning)
 
   const curMsg = msgs[msgs.length - 1]
   if (!curMsg) throw new Error('Empty')
@@ -105,10 +130,8 @@ function buildCodeWhispererRequest(
     }
   }
 
-  history = injectSystemPrompt(history, sys, resolved)
   let curContent = ''
   const curTrs: any[] = []
-  const curImgs: any[] = []
 
   if (curMsg.role === 'assistant') {
     const arm: any = { content: '' }
@@ -116,8 +139,7 @@ function buildCodeWhispererRequest(
     if (Array.isArray(curMsg.content)) {
       for (const p of curMsg.content) {
         if (p.type === 'text') arm.content += p.text || ''
-        else if (p.type === 'thinking' && !usesReasoningEffortSchema(resolved))
-          th += p.thinking || p.text || ''
+        else if (p.type === 'thinking' && !nativeReasoning) th += p.thinking || p.text || ''
         else if (p.type === 'tool_use') {
           if (!arm.toolUses) arm.toolUses = []
           arm.toolUses.push({ input: p.input, name: p.name, toolUseId: p.id })
@@ -177,76 +199,29 @@ function buildCodeWhispererRequest(
           })
         }
       }
-
-      const unifiedImages = extractAllImages(curMsg.content)
-      if (unifiedImages.length > 0) {
-        const { images, omitted } = convertImagesToKiroFormat(unifiedImages)
-        curImgs.push(...images)
-        if (omitted > 0) {
-          curContent += `\n\n[${omitted} image(s) omitted due to API limits]`
-        }
-      }
     } else curContent = getContentText(curMsg)
-    if (!curContent)
-      curContent = curTrs.length ? 'Tool results provided.' : '[system: conversation continues]'
+  }
+  const uim: NonNullable<WireMessage['userInputMessage']> = {
+    content: curContent,
+    modelId: resolved,
+    origin: KIRO_CONSTANTS.ORIGIN_AI_EDITOR
+  }
+  if (curMsg.role === 'user' && Array.isArray(curMsg.content)) attachParts(uim, curMsg.content)
+  if (curTrs.length || cwTools.length) {
+    uim.userInputMessageContext = {
+      ...(curTrs.length && { toolResults: deduplicateToolResults(curTrs) }),
+      ...(cwTools.length && { tools: cwTools })
+    }
   }
   const request: CodeWhispererRequest = {
     conversationState: {
       chatTriggerType: KIRO_CONSTANTS.CHAT_TRIGGER_TYPE_MANUAL,
       conversationId: convId,
-      currentMessage: {
-        userInputMessage: {
-          content: curContent,
-          modelId: resolved,
-          origin: KIRO_CONSTANTS.ORIGIN_AI_EDITOR
-        }
-      }
+      currentMessage: { userInputMessage: uim },
+      history
     }
   }
   if (auth.profileArn) request.profileArn = auth.profileArn
-  const toolUsesInHistory = history.flatMap((h) => h.assistantResponseMessage?.toolUses || [])
-  const allToolUseIdsInHistory = new Set(toolUsesInHistory.map((tu) => tu.toolUseId))
-  const finalCurTrs: any[] = []
-  const orphanedTrs: any[] = []
-  for (const tr of curTrs) {
-    if (allToolUseIdsInHistory.has(tr.toolUseId)) finalCurTrs.push(tr)
-    else {
-      const originalCall = findOriginalToolCall(messages, tr.toolUseId)
-      if (originalCall) {
-        orphanedTrs.push({
-          call: {
-            name: originalCall.name || originalCall.function?.name || 'tool',
-            toolUseId: tr.toolUseId,
-            input:
-              originalCall.input ||
-              (originalCall.function?.arguments ? JSON.parse(originalCall.function.arguments) : {})
-          },
-          result: tr
-        })
-      } else {
-        curContent += `\n\n[Output for tool call ${tr.toolUseId}]:\n${tr.content?.[0]?.text || ''}`
-      }
-    }
-  }
-  if (orphanedTrs.length > 0) {
-    const prev = history[history.length - 1]
-    if (!prev || prev.assistantResponseMessage) {
-      history.push({
-        userInputMessage: {
-          content: 'Running tools...',
-          modelId: resolved,
-          origin: KIRO_CONSTANTS.ORIGIN_AI_EDITOR
-        }
-      })
-    }
-    history.push({
-      assistantResponseMessage: {
-        content: 'I will execute the following tools.',
-        toolUses: orphanedTrs.map((o) => o.call)
-      }
-    })
-    finalCurTrs.push(...orphanedTrs.map((o) => o.result))
-  }
 
   // CodeWhisperer returns the names it received. Rewrite historical tool calls with the
   // same per-request registry used by current tool specifications so replay stays valid.
@@ -257,16 +232,7 @@ function buildCodeWhispererRequest(
       }
     }
   }
-  if (history.length > 0) (request.conversationState as any).history = history
-
-  const uim = request.conversationState.currentMessage.userInputMessage
   if (uim) {
-    uim.content = curContent
-    if (curImgs.length) uim.images = curImgs
-    const ctx: any = {}
-    if (finalCurTrs.length) ctx.toolResults = deduplicateToolResults(finalCurTrs)
-    if (cwTools.length) ctx.tools = cwTools
-    if (Object.keys(ctx).length) uim.userInputMessageContext = ctx
     const hasToolsInHistory = historyHasToolCalling(history)
     if (hasToolsInHistory) {
       const toolNamesInHistory = extractToolNamesFromHistory(history)
@@ -293,7 +259,17 @@ function buildCodeWhispererRequest(
     }
   }
 
-  return { request, resolved, convId, toolNameMap: toolNameRegistry.toOriginalMap() }
+  return {
+    request,
+    resolved,
+    convId,
+    toolNameMap: toolNameRegistry.toOriginalMap(),
+    system: sys,
+    history,
+    current: uim,
+    incomingCount: messages.length,
+    prompt: getContentText(otherMsgs.findLast((m: any) => m.role === 'user'))
+  }
 }
 
 export function transformToCodeWhisperer(
@@ -304,13 +280,9 @@ export function transformToCodeWhisperer(
   think = false,
   budget = 20000
 ): PreparedRequest {
-  const { request, resolved, convId, toolNameMap } = buildCodeWhispererRequest(
-    body,
-    model,
-    auth,
-    think,
-    budget
-  )
+  const { request, resolved, convId, toolNameMap, history, current, system } =
+    buildCodeWhispererRequest(body, model, auth, think, budget)
+  finalizeHistory(request, history, current, system)
   const osP = os.platform(),
     osR = os.release(),
     nodeV = process.version.replace('v', '')
@@ -327,12 +299,12 @@ export function transformToCodeWhisperer(
         Authorization: `Bearer ${auth.access}`,
         'amz-sdk-invocation-id': crypto.randomUUID(),
         'amz-sdk-request': 'attempt=1; max=1',
-        'x-amzn-kiro-agent-mode': 'vibe',
+        ...kiroHeaders(request.profileArn),
         'x-amz-user-agent': 'aws-sdk-js/3.738.0 KiroIDE',
         'user-agent': ua,
         Connection: 'close'
       },
-      body: JSON.stringify(request)
+      body: wireJson(request)
     },
     streaming: true,
     effectiveModel: resolved,
@@ -347,28 +319,61 @@ export function transformToSdkRequest(
   auth: KiroAuthDetails,
   think = false,
   budget = 20000,
-  showToast?: ToastFunction,
-  effortConfig?: EffortConfig
-): SdkPreparedRequest {
-  const { request, resolved, convId, toolNameMap } = buildCodeWhispererRequest(
-    body,
-    model,
-    auth,
-    think,
-    budget,
-    showToast
-  )
+  _showToast?: ToastFunction,
+  config?: RequestConfig
+): PreparedSdkRequest {
+  const resolved = resolveKiroModel(model)
+  const accountId = config?.catalogAccountId
+  const catalog = accountId ? modelCatalog.get(auth, accountId) : undefined
+  if (accountId) void modelCatalog.refresh(auth, accountId)
+  const profile = getRequestFieldsProfile(resolved, catalog?.get(resolved))
+  const incoming = typeof body === 'string' ? JSON.parse(body) : body
+  const requestedLevel = EFFORT_LEVELS.find((level) => level === incoming.reasoning_effort)
+  const thinkingDisabled =
+    incoming.reasoning_effort === 'off' || incoming.reasoning_effort === 'none'
+  if (requestedLevel && profile.acceptsBlock && profile.levels.length) {
+    think = true
+    budget = THINKING_BUDGETS[requestedLevel]
+  }
+  if (thinkingDisabled) think = false
 
-  // Resolve effort level based on config and model capabilities
-  const effort = getEffectiveEffort(
-    resolved,
-    think,
-    budget,
-    effortConfig?.effort,
-    effortConfig?.autoEffortMapping ?? true
-  )
+  const { request, convId, toolNameMap, history, current, system, incomingCount, prompt } =
+    buildCodeWhispererRequest(
+      incoming,
+      model,
+      auth,
+      think,
+      budget,
+      resolved,
+      profile.channel === 'reasoning'
+    )
 
-  const effortSchemaPath = effort ? getEffortSchemaPath(resolved) : undefined
+  const effort =
+    !thinkingDisabled && profile.acceptsBlock
+      ? getEffectiveEffort(
+          resolved,
+          think,
+          budget,
+          config?.effort,
+          config?.autoEffortMapping ?? true,
+          profile
+        )
+      : undefined
+
+  const additionalModelRequestFields = buildModelRequestFields(
+    profile,
+    effort,
+    thinkingDisabled,
+    incoming.max_completion_tokens ?? incoming.max_tokens
+  )
+  if (config?.sessionId) restoreRecentImages(config.sessionId, incomingCount, history, current)
+  const wireRequest = additionalModelRequestFields
+    ? { ...request, additionalModelRequestFields }
+    : request
+  const overflow = finalizeHistory(wireRequest, history, current, system, config?.maxPayloadBytes)
+  const conversationKey = config?.sessionId
+    ? `session:${config.sessionId}`
+    : `prompt:${crypto.createHash('sha256').update(model).update('\0').update(prompt).digest('hex')}`
 
   return {
     conversationState: request.conversationState,
@@ -379,6 +384,8 @@ export function transformToSdkRequest(
     region: extractRegionFromArn(auth.profileArn) ?? auth.region,
     toolNameMap,
     effort,
-    effortSchemaPath
+    additionalModelRequestFields,
+    overflow,
+    conversationKey
   }
 }

@@ -3,87 +3,26 @@ import type Libsql from 'libsql'
 type Database = Libsql.Database
 
 export function runMigrations(db: Database): void {
-  migrateToUniqueRefreshToken(db)
-  migrateRealEmailColumn(db)
-  migrateUsageTable(db)
-  migrateStartUrlColumn(db)
-  migrateOidcRegionColumn(db)
-  migrateDropRefreshTokenUniqueIndex(db)
-}
-
-function migrateToUniqueRefreshToken(db: Database): void {
-  const hasIndex = db
-    .prepare(
-      "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_refresh_token_unique'"
-    )
-    .get()
-
-  if (hasIndex) return
-
-  db.exec('BEGIN TRANSACTION')
-  try {
-    const duplicates = db
-      .prepare(
-        `
-        SELECT refresh_token, COUNT(*) as count 
-        FROM accounts 
-        GROUP BY refresh_token 
-        HAVING count > 1
-      `
-      )
-      .all() as any[]
-
-    for (const dup of duplicates) {
-      const accounts = db
-        .prepare(
-          'SELECT * FROM accounts WHERE refresh_token = ? ORDER BY last_used DESC, expires_at DESC'
-        )
-        .all(dup.refresh_token) as any[]
-
-      if (accounts.length > 1) {
-        const keep = accounts[0]
-        const remove = accounts.slice(1)
-
-        const mergedUsedCount = Math.max(...accounts.map((a: any) => a.used_count || 0))
-        const mergedLimitCount = Math.max(...accounts.map((a: any) => a.limit_count || 0))
-        const mergedLastUsed = Math.max(...accounts.map((a: any) => a.last_used || 0))
-        const mergedFailCount = Math.max(...accounts.map((a: any) => a.fail_count || 0))
-
-        db.prepare(
-          `
-            UPDATE accounts SET 
-              used_count = ?, 
-              limit_count = ?, 
-              last_used = ?,
-              fail_count = ?
-            WHERE id = ?
-          `
-        ).run(mergedUsedCount, mergedLimitCount, mergedLastUsed, mergedFailCount, keep.id)
-
-        for (const acc of remove) {
-          db.prepare('DELETE FROM accounts WHERE id = ?').run(acc.id)
-        }
-      }
-    }
-
-    db.exec('CREATE UNIQUE INDEX idx_refresh_token_unique ON accounts(refresh_token)')
-    db.exec('COMMIT')
-  } catch (e) {
-    db.exec('ROLLBACK')
-    throw e
-  }
+  // Get the write lock before checking the schema so concurrent openers cannot race.
+  db.transaction(() => {
+    migrateRealEmailColumn(db)
+    migrateUsageTable(db)
+    migrateStartUrlColumn(db)
+    migrateOidcRegionColumn(db)
+    migrateDropRefreshTokenUniqueIndex(db)
+    migrateModelCatalogTable(db)
+    migrateUsagePanelTables(db)
+  }).immediate()
 }
 
 function migrateRealEmailColumn(db: Database): void {
   const columns = db.prepare('PRAGMA table_info(accounts)').all() as any[]
   const names = new Set(columns.map((c) => c.name))
   if (names.has('real_email')) {
-    db.exec('BEGIN TRANSACTION')
-    try {
-      db.exec(
-        "UPDATE accounts SET email = real_email WHERE real_email IS NOT NULL AND real_email != '' AND email LIKE 'builder-id@aws.amazon.com%'"
-      )
-      db.exec(`
+    db.exec(
+      "UPDATE accounts SET email = real_email WHERE real_email IS NOT NULL AND real_email != '' AND email LIKE 'builder-id@aws.amazon.com%'"
+    )
+    db.exec(`
           CREATE TABLE accounts_new (
             id TEXT PRIMARY KEY, email TEXT NOT NULL, auth_method TEXT NOT NULL,
             region TEXT NOT NULL, oidc_region TEXT, client_id TEXT, client_secret TEXT, profile_arn TEXT,
@@ -94,16 +33,12 @@ function migrateRealEmailColumn(db: Database): void {
             used_count INTEGER DEFAULT 0, limit_count INTEGER DEFAULT 0, last_sync INTEGER DEFAULT 0
           )
         `)
-      db.exec(`
+    db.exec(`
           INSERT INTO accounts_new (id, email, auth_method, region, oidc_region, client_id, client_secret, profile_arn, start_url, refresh_token, access_token, expires_at, rate_limit_reset, is_healthy, unhealthy_reason, recovery_time, fail_count, last_used, used_count, limit_count, last_sync)
           SELECT id, email, auth_method, region, NULL, client_id, client_secret, profile_arn, NULL, refresh_token, access_token, expires_at, COALESCE(rate_limit_reset, 0), COALESCE(is_healthy, 1), unhealthy_reason, recovery_time, COALESCE(fail_count, 0), COALESCE(last_used, 0), 0, 0, 0 FROM accounts
         `)
-      db.exec('DROP TABLE accounts')
-      db.exec('ALTER TABLE accounts_new RENAME TO accounts')
-      db.exec('COMMIT')
-    } catch (e) {
-      db.exec('ROLLBACK')
-    }
+    db.exec('DROP TABLE accounts')
+    db.exec('ALTER TABLE accounts_new RENAME TO accounts')
   } else {
     const needed: Record<string, string> = {
       fail_count: 'INTEGER DEFAULT 0',
@@ -182,4 +117,38 @@ function migrateDropRefreshTokenUniqueIndex(db: Database): void {
       db.prepare('DELETE FROM accounts WHERE id = ?').run(row.id)
     }
   }
+}
+
+function migrateModelCatalogTable(db: Database): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS model_catalog (
+      key TEXT PRIMARY KEY, models TEXT NOT NULL, attempted_at INTEGER NOT NULL,
+      ttl_ms INTEGER NOT NULL
+    )
+  `)
+}
+
+function migrateUsagePanelTables(db: Database): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS account_usage_quota (
+      account_id TEXT PRIMARY KEY, used REAL NOT NULL, quota_limit REAL NOT NULL,
+      updated_at INTEGER NOT NULL, info TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS panel_usage_readings (
+      account_id TEXT NOT NULL, at INTEGER NOT NULL, used REAL NOT NULL,
+      PRIMARY KEY (account_id, at)
+    );
+    CREATE INDEX IF NOT EXISTS idx_panel_readings_at ON panel_usage_readings (at);
+    CREATE TABLE IF NOT EXISTS panel_usage_events (
+      session_id TEXT, account_id TEXT NOT NULL, at INTEGER NOT NULL, credits REAL NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_panel_usage_at ON panel_usage_events (at);
+    CREATE TABLE IF NOT EXISTS panel_plugin_instances (
+      pid INTEGER PRIMARY KEY, version TEXT NOT NULL, source TEXT, last_seen INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS panel_usage_meta (
+      key TEXT PRIMARY KEY, value INTEGER NOT NULL
+    );
+  `)
+  db.prepare("INSERT OR IGNORE INTO panel_usage_meta VALUES ('metered_since', ?)").run(Date.now())
 }

@@ -1,6 +1,36 @@
+import { buildUrl, KIRO_CONSTANTS, resolveAccountRegion } from '../constants'
+import { kiroHeaders } from './http-headers'
+import * as logger from './logger'
 import { KiroAuthDetails, ManagedAccount } from './types'
 
-export async function fetchUsageLimits(auth: KiroAuthDetails): Promise<any> {
+export interface QuotaInfo {
+  plan?: string
+  planType?: string
+  overageStatus?: 'ENABLED' | 'DISABLED'
+  overageRate?: number
+  overageCap?: number
+  currentOverages?: number
+  unit?: string
+  resetAt?: number
+}
+
+export interface UsageResult {
+  usedCount: number
+  limitCount: number
+  email?: string
+  quota: QuotaInfo
+}
+
+export function usageNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined
+}
+
+function usageLabel(value: unknown): string | undefined {
+  return typeof value === 'string' && /^[\p{L}\p{N} _()+.-]{1,80}$/u.test(value) ? value : undefined
+}
+
+export async function fetchUsageLimits(auth: KiroAuthDetails): Promise<UsageResult> {
+  const region = resolveAccountRegion(auth, logger.warn)
   // Try different parameter combinations
   const attempts: Array<{ resourceType?: string; origin?: string }> = [
     { resourceType: 'AGENTIC_REQUEST', origin: 'AI_EDITOR' },
@@ -12,7 +42,7 @@ export async function fetchUsageLimits(auth: KiroAuthDetails): Promise<any> {
   let lastError: Error | null = null
 
   for (const [index, params] of attempts.entries()) {
-    const url = new URL(`https://q.${auth.region}.amazonaws.com/getUsageLimits`)
+    const url = new URL(buildUrl(KIRO_CONSTANTS.USAGE_LIMITS_URL, region))
     url.searchParams.set('isEmailRequired', 'true')
     if (params.origin) url.searchParams.set('origin', params.origin)
     if (params.resourceType) url.searchParams.set('resourceType', params.resourceType)
@@ -24,7 +54,7 @@ export async function fetchUsageLimits(auth: KiroAuthDetails): Promise<any> {
         headers: {
           Authorization: `Bearer ${auth.access}`,
           'Content-Type': 'application/json',
-          'x-amzn-kiro-agent-mode': 'vibe',
+          ...kiroHeaders(auth.profileArn),
           'amz-sdk-request': 'attempt=1; max=1'
         }
       })
@@ -59,23 +89,42 @@ export async function fetchUsageLimits(auth: KiroAuthDetails): Promise<any> {
       }
 
       const data: any = await res.json()
+      const breakdown: any[] = Array.isArray(data?.usageBreakdownList)
+        ? data.usageBreakdownList.filter((item: unknown) => item && typeof item === 'object')
+        : []
       let usedCount = 0,
         limitCount = 0
-      if (Array.isArray(data.usageBreakdownList)) {
-        for (const s of data.usageBreakdownList) {
-          // Kiro reports a rounded integer (currentUsage) plus the exact value
-          // (currentUsageWithPrecision) — the latter is what the Kiro dashboard
-          // shows (e.g. 70.45 credits). Prefer it; fall back to the integer.
-          if (s.freeTrialInfo) {
-            usedCount +=
-              s.freeTrialInfo.currentUsageWithPrecision ?? s.freeTrialInfo.currentUsage ?? 0
-            limitCount += s.freeTrialInfo.usageLimitWithPrecision ?? s.freeTrialInfo.usageLimit ?? 0
-          }
-          usedCount += s.currentUsageWithPrecision ?? s.currentUsage ?? 0
-          limitCount += s.usageLimitWithPrecision ?? s.usageLimit ?? 0
+      for (const resource of breakdown) {
+        for (const s of [resource, resource.freeTrialInfo]) {
+          // The dashboard uses exact fractional credits when the API supplies them.
+          usedCount +=
+            usageNumber(s?.currentUsageWithPrecision) ?? usageNumber(s?.currentUsage) ?? 0
+          limitCount += usageNumber(s?.usageLimitWithPrecision) ?? usageNumber(s?.usageLimit) ?? 0
         }
       }
-      return { usedCount, limitCount, email: data.userInfo?.email }
+      const primary =
+        breakdown.find((s) => s.resourceType === 'CREDIT' || s.displayName === 'Credit') ??
+        breakdown[0]
+      const reset = usageNumber(primary?.nextDateReset) ?? usageNumber(data?.nextDateReset)
+      const status = data?.overageConfiguration?.overageStatus
+      return {
+        usedCount,
+        limitCount,
+        email: typeof data?.userInfo?.email === 'string' ? data.userInfo.email : undefined,
+        quota: {
+          plan: usageLabel(data?.subscriptionInfo?.subscriptionTitle),
+          planType: usageLabel(data?.subscriptionInfo?.type),
+          overageStatus: status === 'ENABLED' || status === 'DISABLED' ? status : undefined,
+          overageRate: usageNumber(primary?.overageRate),
+          overageCap:
+            usageNumber(primary?.overageCapWithPrecision) ?? usageNumber(primary?.overageCap),
+          currentOverages:
+            usageNumber(primary?.currentOveragesWithPrecision) ??
+            usageNumber(primary?.currentOverages),
+          unit: usageLabel(primary?.displayNamePlural ?? primary?.displayName),
+          resetAt: reset === undefined ? undefined : usageNumber(reset * 1000)
+        }
+      }
     } catch (e) {
       // Network errors bubble up — don't try the next param combo.
       throw e instanceof Error ? e : new Error(String(e))
@@ -99,8 +148,10 @@ export function summarizeUsage(
 
 export function updateAccountQuota(
   account: ManagedAccount,
-  usage: any,
-  accountManager?: any
+  usage: Partial<UsageResult>,
+  accountManager?: {
+    updateUsage(id: string, meta: Pick<UsageResult, 'usedCount' | 'limitCount' | 'email'>): void
+  }
 ): void {
   const meta = {
     usedCount: usage.usedCount || 0,

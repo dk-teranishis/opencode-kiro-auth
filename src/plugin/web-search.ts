@@ -1,9 +1,9 @@
-import { KIRO_CONSTANTS } from '../constants.js'
-import { accessTokenExpired } from '../kiro/auth.js'
+import { KIRO_CONSTANTS, resolveAccountRegion } from '../constants.js'
+import type { TokenRefresher } from '../core/auth/token-refresher.js'
 import type { AccountManager } from './accounts.js'
+import { isPermanentError } from './health.js'
+import { kiroHeaders } from './http-headers.js'
 import * as logger from './logger.js'
-import { refreshAccessToken } from './token.js'
-import type { KiroAuthDetails } from './types'
 
 // Kiro exposes a server-side web search via the CodeWhisperer InvokeMCP target.
 // It speaks JSON-RPC (tools/call) and requires a profileArn, so it is only
@@ -31,7 +31,9 @@ interface McpResponse {
  */
 export async function kiroWebSearch(
   accountManager: AccountManager,
-  query: string
+  query: string,
+  tokenRefresher: TokenRefresher,
+  showToast: Parameters<TokenRefresher['refreshIfNeeded']>[2]
 ): Promise<WebSearchResult[]> {
   const account = accountManager.getCurrentOrNext()
   if (!account) throw new Error('No healthy Kiro account available')
@@ -39,16 +41,24 @@ export async function kiroWebSearch(
     throw new Error('Web search requires a Kiro Pro account (no profileArn on this account)')
   }
 
-  let auth: KiroAuthDetails = accountManager.toAuthDetails(account)
-  if (accessTokenExpired(auth)) {
-    auth = await refreshAccessToken(auth)
-    accountManager.updateFromAuth(account, auth)
+  const refreshed = await tokenRefresher.refreshIfNeeded(
+    account,
+    accountManager.toAuthDetails(account),
+    showToast
+  )
+  if (refreshed.shouldContinue) {
+    throw new Error(
+      isPermanentError(refreshed.account.unhealthyReason)
+        ? 'This Kiro session expired. Sign in to Kiro again and retry.'
+        : 'Kiro sign-in is temporarily unavailable. Retry shortly.'
+    )
   }
+  const auth = accountManager.toAuthDetails(refreshed.account)
 
   const trimmed = query.length > MAX_QUERY_LENGTH ? query.slice(0, MAX_QUERY_LENGTH) : query
   const url = KIRO_CONSTANTS.BASE_URL.replace('/generateAssistantResponse', '/').replace(
     '{{region}}',
-    auth.region
+    resolveAccountRegion(auth, logger.warn)
   )
 
   const res = await fetch(url, {
@@ -57,7 +67,7 @@ export async function kiroWebSearch(
       Authorization: `Bearer ${auth.access}`,
       'Content-Type': 'application/x-amz-json-1.0',
       'X-Amz-Target': MCP_TARGET,
-      'x-amzn-kiro-agent-mode': 'vibe'
+      ...kiroHeaders(auth.profileArn)
     },
     body: JSON.stringify({
       profileArn: auth.profileArn,

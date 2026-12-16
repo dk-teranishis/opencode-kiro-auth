@@ -1,6 +1,6 @@
 import Database from 'libsql'
 import { existsSync } from 'node:fs'
-import { extractRegionFromArn, normalizeRegion } from '../../constants'
+import { isValidRegion, resolveAccountRegion } from '../../constants'
 import { createDeterministicAccountId } from '../accounts'
 import * as logger from '../logger'
 import { kiroDb } from '../storage/sqlite'
@@ -43,6 +43,10 @@ export async function syncFromKiroCli() {
     )
     const deviceReg = safeJsonParse(deviceRegRow?.value)
     const regCreds = deviceReg ? findClientCredsRecursive(deviceReg) : {}
+    const registrationRegion =
+      typeof deviceReg?.region === 'string' && isValidRegion(deviceReg.region)
+        ? deviceReg.region
+        : undefined
     const syncedAccounts: SyncedCliAccount[] = []
 
     for (const row of rows) {
@@ -54,10 +58,12 @@ export async function syncFromKiroCli() {
         const authMethod = isIdc ? 'idc' : 'desktop'
         let profileArn: string | undefined = data.profile_arn || data.profileArn
         if (!profileArn && isIdc) profileArn = activeProfileArn || readActiveProfileArnFromKiroCli()
-        // serviceRegion wins over data.region: kiro-cli stores data.region as the
-        // OIDC region (often us-east-1) regardless of where the account actually lives.
-        const serviceRegion = extractRegionFromArn(profileArn) || normalizeRegion(data.region)
-        const oidcRegion = serviceRegion
+        const serviceRegion = resolveAccountRegion({ profileArn, region: data.region }, logger.warn)
+        const sessionRegion =
+          typeof data.region === 'string' && isValidRegion(data.region) ? data.region : undefined
+        const oidcRegion = isIdc
+          ? (registrationRegion ?? sessionRegion ?? serviceRegion)
+          : undefined
         const startUrl: string | undefined =
           typeof data.start_url === 'string'
             ? data.start_url
@@ -80,6 +86,32 @@ export async function syncFromKiroCli() {
 
         const cliExpiresAt =
           normalizeExpiresAt(data.expires_at ?? data.expiresAt) || Date.now() + 3600000
+        const cached = kiroDb
+          .getAccounts()
+          .find(
+            (a) =>
+              a.auth_method === authMethod &&
+              a.refresh_token === refreshToken &&
+              (a.profile_arn ?? undefined) === profileArn &&
+              a.is_healthy === 1 &&
+              a.expires_at >= cliExpiresAt &&
+              a.expires_at > Date.now() &&
+              !a.email.startsWith('placeholder-')
+          )
+        if (cached) {
+          if (oidcRegion && cached.oidc_region !== oidcRegion) {
+            kiroDb.updateAccountOidcRegion(cached.id, refreshToken, oidcRegion)
+          }
+          // A cached credential with a known identity doesn't need a startup quota call.
+          syncedAccounts.push({
+            id: cached.id,
+            email: cached.email,
+            authMethod,
+            clientId,
+            profileArn
+          })
+          continue
+        }
 
         let usedCount = 0
         let limitCount = 0
@@ -165,8 +197,13 @@ export async function syncFromKiroCli() {
           existingById.is_healthy === 1 &&
           existingById.expires_at >= cliExpiresAt &&
           existingById.expires_at > Date.now()
-        )
+        ) {
+          if (oidcRegion && existingById.oidc_region !== oidcRegion) {
+            kiroDb.updateAccountOidcRegion(id, refreshToken, oidcRegion)
+          }
+          syncedAccounts.push({ id, email: resolvedEmail, authMethod, clientId, profileArn })
           continue
+        }
 
         if (usageOk) {
           const placeholderEmail = makePlaceholderEmail(
